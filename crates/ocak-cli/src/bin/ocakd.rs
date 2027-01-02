@@ -5,6 +5,8 @@ use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+#[path = "../profiles.rs"]
+mod profiles;
 #[cfg(windows)]
 #[path = "../session_end.rs"]
 mod session_end;
@@ -54,6 +56,12 @@ struct Args {
     /// Most decoder tokens one image may take (larger images are scaled down)
     #[arg(long, env = "OCAK_VISION_MAX_TOKENS", default_value_t = 512)]
     vision_max_tokens: usize,
+    /// Apply a hardware-tuned performance profile from `<models-dir>/ocak-profiles.ini` (created by `ocak tune`)
+    #[arg(long, env = "OCAK_PROFILE", value_enum)]
+    profile: Option<profiles::TuneProfile>,
+    /// Model id to select from `ocak-profiles.ini` when `--profile` is set [default: sole model in `--models-dir`, else `[*:<profile>]`]
+    #[arg(long)]
+    profile_model: Option<String>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -66,6 +74,61 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let args = Args::parse();
+    // Apply `--profile` before worker threads spawn and before `configure_apu_defaults()` reads env vars.
+    if let Some(prof) = args.profile {
+        let dir = args.models_dir.clone().unwrap_or_else(|| {
+            std::env::var("HOME")
+                .map(|h| PathBuf::from(h).join("models"))
+                .unwrap_or_else(|_| PathBuf::from("./models"))
+        });
+        // If `--profile-model` wasn't passed and the models dir holds a single model, match its specific section.
+        let model_hint = args.profile_model.clone().or_else(|| {
+            let mut models: Vec<_> = ocak_gguf::catalog::scan(std::slice::from_ref(&dir))
+                .into_iter()
+                .filter(|e| !e.is_mmproj)
+                .collect();
+            if models.len() == 1 {
+                Some(models.remove(0).id)
+            } else {
+                None
+            }
+        });
+        // Resolve target context tier from `--max-ctx`, else `models-preset.ini`, else 16384.
+        let presets_path = args.presets.clone().unwrap_or_else(|| dir.join("models-preset.ini"));
+        let presets = ocak_gguf::preset::Presets::load(&presets_path);
+        let preset_ctx = model_hint
+            .as_deref()
+            .and_then(|m| presets.ctx_size(m))
+            .or_else(|| presets.ctx_size("*"))
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| v > 0);
+        let req_ctx = args.max_ctx.or(preset_ctx).or(Some(16_384));
+        let res = profiles::apply_profile_before_threads(&dir, model_hint.as_deref(), req_ctx, prof)?;
+        let extra = if res.skipped_by_env.is_empty() {
+            String::new()
+        } else {
+            format!(", kept explicit env: {}", res.skipped_by_env.join(", "))
+        };
+        eprintln!(
+            "ocakd: profile '{}' loaded from {} ({} var(s) applied{extra})",
+            prof.as_str(),
+            res.source,
+            res.applied.len()
+        );
+        if res.exceeds_tuned_ctx {
+            let drop_note = if res.dropped_for_ctx_safety.is_empty() {
+                String::new()
+            } else {
+                format!("; dropped {} for safety", res.dropped_for_ctx_safety.join(", "))
+            };
+            eprintln!(
+                "ocakd: warning: requested ctx {} exceeds tuned tier {} ({}){drop_note}",
+                req_ctx.unwrap_or(0),
+                res.tuned_ctx.unwrap_or(0),
+                res.source
+            );
+        }
+    }
     ocak_engine::set_gpu_options(
         args.gpu.as_deref(),
         args.gpus.as_deref(),

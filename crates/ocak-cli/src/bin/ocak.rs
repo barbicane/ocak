@@ -6,7 +6,7 @@ use ocak_gguf::catalog::scan;
 use ocak_gguf::preset::Presets;
 use ocak_sysfs::{cpu_info, discover_amd_gpu, host_memory};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -24,6 +24,9 @@ struct Cli {
     /// Run the DFlash drafter on this GPU (index or name) instead of the model's
     #[arg(long, global = true, env = "OCAK_DRAFT_GPU")]
     draft_gpu: Option<String>,
+    /// Apply a hardware-tuned performance profile from `<models-dir>/ocak-profiles.ini` (created by `ocak tune`)
+    #[arg(long, global = true, env = "OCAK_PROFILE", value_enum)]
+    profile: Option<profiles::TuneProfile>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -47,12 +50,16 @@ mod chat;
 mod connect;
 #[path = "../hf.rs"]
 mod hf;
+#[path = "../profiles.rs"]
+mod profiles;
 #[path = "../run.rs"]
 mod run;
 #[path = "../shrink.rs"]
 mod shrink;
 #[path = "../top.rs"]
 mod top;
+#[path = "../tune.rs"]
+mod tune;
 #[path = "../update.rs"]
 mod update;
 
@@ -259,6 +266,58 @@ enum Cmd {
         #[arg(long, default_value = "vk")]
         backend: String,
     },
+    /// Benchmark a local model across candidate Ocak settings and save `exact`, `balanced`, and `turbo` profiles
+    Tune {
+        /// Model file, id, or unique substring in `--models-dir` (optional with `--show`)
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, env = "OCAK_MODELS_DIR")]
+        models_dir: Option<PathBuf>,
+        /// Target context window(s) in tokens (comma-separated, e.g. `32768` or `65536,131072,262144,524288,1048576`) [default: `ctx-size` from preset file, else 16384]
+        #[arg(long, value_delimiter = ',')]
+        ctx: Vec<usize>,
+        /// Backend to calibrate: vk (default), hip or cpu
+        #[arg(long, default_value = "vk")]
+        backend: String,
+        /// Allow benchmarking disk-writing options such as `OCAK_RBA_COLD=nvme` (off by default to keep SSD read-only)
+        #[arg(long)]
+        allow_disk_write: bool,
+        /// Profiles to calibrate (comma-separated subset of exact,balanced,turbo)
+        #[arg(long, value_delimiter = ',', value_enum, default_values_t = vec![profiles::TuneProfile::Exact, profiles::TuneProfile::Balanced, profiles::TuneProfile::Turbo])]
+        profiles: Vec<profiles::TuneProfile>,
+        /// Override benchmark prompt length in tokens [default: 1024 for <=16K, 3072 for 32K, 20480 for >=64K]
+        #[arg(long)]
+        prompt_tokens: Option<usize>,
+        /// Number of greedy tokens decoded per candidate trial
+        #[arg(long, default_value_t = 48)]
+        decode_tokens: usize,
+        /// Print benchmark results without modifying `ocak-profiles.ini`
+        #[arg(long)]
+        dry_run: bool,
+        /// Also print copy-pasteable shell and systemd environment blocks for each winning profile
+        #[arg(long)]
+        print_env: bool,
+        /// Display saved profiles from `ocak-profiles.ini` without running benchmarks
+        #[arg(long)]
+        show: bool,
+        /// Per-trial timeout in seconds
+        #[arg(long, default_value_t = 240)]
+        timeout_secs: u64,
+    },
+    /// Internal isolated single-trial probe invoked by `ocak tune`
+    #[command(hide = true)]
+    TuneProbe {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        ctx: usize,
+        #[arg(long)]
+        prompt_tokens: usize,
+        #[arg(long)]
+        decode_tokens: usize,
+        #[arg(long, default_value = "vk")]
+        backend: String,
+    },
     /// Download a GGUF from Hugging Face: `owner/repo`, `owner/repo:Q4_K_M`, `owner/repo/file.gguf` or a URL
     Pull {
         spec: String,
@@ -413,6 +472,73 @@ fn main() -> Result<()> {
         }
     }
     let cli = Cli::parse();
+    // Apply `--profile` before worker threads spawn and before `configure_apu_defaults()` reads env vars.
+    if let Some(prof) = cli.profile {
+        let target: Option<(Option<PathBuf>, Option<String>, Option<usize>)> = match &cli.cmd {
+            Cmd::Run { model, max_ctx, raw, .. } => {
+                // Prefer `ocak-profiles.ini` beside the model file if present, else `default_models_dir()`.
+                let beside = model
+                    .parent()
+                    .filter(|d| profiles::ProfileStore::path_in(d).is_file())
+                    .map(Path::to_path_buf);
+                let eff_ctx = max_ctx.or(Some(if *raw { 2048 } else { 8192 }));
+                Some((beside, Some(model.to_string_lossy().into_owned()), eff_ctx))
+            }
+            Cmd::Chat {
+                model,
+                models_dir,
+                max_ctx,
+                ..
+            } => {
+                let dir_opt = models_dir.clone().or_else(|| {
+                    model
+                        .as_deref()
+                        .and_then(|m| Path::new(m).parent())
+                        .filter(|d| profiles::ProfileStore::path_in(d).is_file())
+                        .map(Path::to_path_buf)
+                });
+                let dir_for_preset = dir_opt.clone().unwrap_or_else(default_models_dir);
+                let preset_ctx = model.as_deref().and_then(|m| {
+                    let mid = profiles::canonical_model_id(m);
+                    Presets::load(&dir_for_preset.join("models-preset.ini"))
+                        .ctx_size(&mid)
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|&v| v > 0)
+                });
+                Some((dir_opt, model.clone(), max_ctx.or(preset_ctx).or(Some(16_384))))
+            }
+            Cmd::Bench { models_dir, filter, .. } => Some((models_dir.clone(), filter.clone(), None)),
+            _ => None,
+        };
+        if let Some((dir_opt, model_hint, req_ctx)) = target {
+            let dir = dir_opt.unwrap_or_else(default_models_dir);
+            let res = profiles::apply_profile_before_threads(&dir, model_hint.as_deref(), req_ctx, prof)?;
+            let extra = if res.skipped_by_env.is_empty() {
+                String::new()
+            } else {
+                format!(", kept explicit env: {}", res.skipped_by_env.join(", "))
+            };
+            eprintln!(
+                "ocak: profile '{}' loaded from {} ({} var(s) applied{extra})",
+                prof.as_str(),
+                res.source,
+                res.applied.len()
+            );
+            if res.exceeds_tuned_ctx {
+                let drop_note = if res.dropped_for_ctx_safety.is_empty() {
+                    String::new()
+                } else {
+                    format!("; dropped {} for safety", res.dropped_for_ctx_safety.join(", "))
+                };
+                eprintln!(
+                    "ocak: warning: requested ctx {} exceeds tuned tier {} ({}){drop_note}",
+                    req_ctx.unwrap_or(0),
+                    res.tuned_ctx.unwrap_or(0),
+                    res.source
+                );
+            }
+        }
+    }
     ocak_engine::set_gpu_options(
         cli.gpu.as_deref(),
         cli.gpus.as_deref(),
@@ -1381,6 +1507,65 @@ async fn async_main(cli: Cli) -> Result<()> {
                     eprintln!("{report}");
                 }
             }
+        }
+        Cmd::Tune {
+            model,
+            models_dir,
+            ctx,
+            backend,
+            allow_disk_write,
+            profiles: profs,
+            prompt_tokens,
+            decode_tokens,
+            dry_run,
+            print_env,
+            show,
+            timeout_secs,
+        } => {
+            let models_dir = models_dir.unwrap_or_else(default_models_dir);
+            let bk = match backend.as_str() {
+                "cpu" => BackendKind::CpuAvx2,
+                "hip" => BackendKind::Hip,
+                "vk" | "vulkan" => BackendKind::Vulkan,
+                other => anyhow::bail!("unknown backend {other:?} (expected vk, hip or cpu)"),
+            };
+            let show_profile = cli.profile;
+            tune::run(tune::TuneOpts {
+                model,
+                models_dir,
+                ctxs: ctx,
+                backend: bk,
+                allow_disk_write,
+                profiles: profs,
+                prompt_tokens,
+                decode_tokens,
+                dry_run,
+                print_env,
+                show,
+                show_profile,
+                timeout_secs,
+            })?;
+        }
+        Cmd::TuneProbe {
+            model,
+            ctx,
+            prompt_tokens,
+            decode_tokens,
+            backend,
+        } => {
+            let bk = match backend.as_str() {
+                "cpu" => BackendKind::CpuAvx2,
+                "hip" => BackendKind::Hip,
+                "vk" | "vulkan" => BackendKind::Vulkan,
+                other => anyhow::bail!("unknown backend {other:?} (expected vk, hip or cpu)"),
+            };
+            tune::run_probe(tune::ProbeOpts {
+                model,
+                ctx,
+                prompt_tokens,
+                decode_tokens,
+                backend: bk,
+            })?;
         }
         Cmd::Pull {
             spec,
