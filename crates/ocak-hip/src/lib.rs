@@ -695,6 +695,58 @@ mod tests {
     }
 
     #[test]
+    fn hip_qmm_q5_k_f16_matches_reference() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(0x5f16);
+        let shapes: &[(usize, usize, &[usize])] = &[
+            (2048, 512, &[64, 128, 256, 512, 1024]),
+            (2048, 2048, &[64, 256]),
+            (2048, 8192, &[64, 256]),
+            (4096, 2048, &[64, 128]),
+            (2048, 12288, &[64, 1024]),
+        ];
+        for &(k, m, batches) in shapes {
+            let w = rand_weights(GgmlType::Q5K, k, m, &mut rng);
+            let max_batch = *batches.iter().max().unwrap();
+            let x: Vec<f32> = (0..max_batch * k).map(|_| rng.f()).collect();
+            let bw = ctx.buffer_from_slice(&w).unwrap();
+            let bx = ctx.buffer_from_slice(&x).unwrap();
+            let bxq = ctx.alloc_buffer(max_batch * k).unwrap();
+            let bxsc = ctx.alloc_buffer((max_batch * k / 32) * 16).unwrap();
+            kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (max_batch * k / 32) as u32).unwrap();
+            let by_ref = ctx.alloc_buffer(max_batch * m * 4).unwrap();
+            let by_new = ctx.alloc_buffer(max_batch * m * 4).unwrap();
+            for &batch in batches {
+                let x_b = bx.sub_buffer(0, batch * k * 4).unwrap();
+                let xq_b = bxq.sub_buffer(0, batch * k).unwrap();
+                let xsc_b = bxsc.sub_buffer(0, (batch * k / 32) * 16).unwrap();
+                let y_ref = by_ref.sub_buffer(0, batch * m * 4).unwrap();
+                let y_new = by_new.sub_buffer(0, batch * m * 4).unwrap();
+                kernels
+                    .qmm_q5_k_ref(&stream, &bw, &xq_b, &xsc_b, &y_ref, k as u32, m as u32, batch as u32)
+                    .unwrap();
+                kernels
+                    .qmm_q5_k_f16dot(&stream, &bw, &x_b, &y_new, k as u32, m as u32, batch as u32)
+                    .unwrap();
+                stream.synchronize().unwrap();
+                let (mut a, mut b) = (vec![0f32; batch * m], vec![0f32; batch * m]);
+                y_ref.download(bytemuck::cast_slice_mut(&mut a)).unwrap();
+                y_new.download(bytemuck::cast_slice_mut(&mut b)).unwrap();
+                let max_ref = a.iter().fold(0.0f32, |acc, v| acc.max(v.abs())).max(1e-6);
+                let maxdiff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+                let rel = maxdiff / max_ref;
+                assert!(b.iter().all(|v| v.is_finite()), "q5_k f16 non-finite k={k} m={m} batch={batch}");
+                assert!(
+                    rel < 5e-3 && maxdiff <= 1e-2 + 5e-3 * max_ref,
+                    "q5_k f16 k={k} m={m} batch={batch}: rel={rel} maxdiff={maxdiff} max_ref={max_ref}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn hip_blas_dense_matches_qmm() {
         let Some((_g, ctx)) = try_ctx() else { return };
         let kernels = HipKernels::compile(&ctx).unwrap();
@@ -2085,6 +2137,214 @@ mod tests {
             for i in 0..len {
                 assert_eq!(va[i].to_bits(), vb[i].to_bits(), "{label}[{i}]: generic {} fused {}", va[i], vb[i]);
             }
+        }
+    }
+
+    #[test]
+    fn hip_qwen4_ffn_prep_topk_swiglu_q8_matches_unfused() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let moe = HipMoeOps::compile(&ctx).unwrap();
+        let ops = HipDenseOps::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(0x8f11);
+        let (k, n_exp, n_used, m_router, m_shared) = (2048usize, 256usize, 8usize, 256usize, 512usize);
+        let max_batch = 5usize;
+        let wr = rand_weights(GgmlType::F32, k, m_router, &mut rng);
+        let wg = rand_weights(GgmlType::Q8_0, k, m_shared, &mut rng);
+        let wu = rand_weights(GgmlType::Q8_0, k, m_shared, &mut rng);
+        let x: Vec<f32> = (0..max_batch * k).map(|_| rng.f()).collect();
+        let bwr = ctx.buffer_from_slice(&wr).unwrap();
+        let bwg = ctx.buffer_from_slice(&wg).unwrap();
+        let bwu = ctx.buffer_from_slice(&wu).unwrap();
+        let bx = ctx.buffer_from_slice(&x).unwrap();
+        let bxq = ctx.alloc_buffer(max_batch * k).unwrap();
+        let bxsc = ctx.alloc_buffer(max_batch * (k / 32) * 16).unwrap();
+        for t in 0..max_batch {
+            let x_t = bx.sub_buffer(t * k * 4, k * 4).unwrap();
+            let q_t = bxq.sub_buffer(t * k, k).unwrap();
+            let s_t = bxsc.sub_buffer(t * (k / 32) * 16, (k / 32) * 16).unwrap();
+            kernels.quant_q8(&stream, &x_t, &q_t, &s_t, (k / 32) as u32).unwrap();
+        }
+        let rb = HipWType::Q8_0.row_bytes(k as u32);
+        let ref_logits = ctx.alloc_buffer(max_batch * m_router * 4).unwrap();
+        let ref_gate = ctx.alloc_buffer(max_batch * m_shared * 4).unwrap();
+        let ref_up = ctx.alloc_buffer(max_batch * m_shared * 4).unwrap();
+        let ref_ids = ctx.alloc_buffer(max_batch * n_used * 4).unwrap();
+        let ref_wts = ctx.alloc_buffer(max_batch * n_used * 4).unwrap();
+        let ref_out = ctx.alloc_buffer(max_batch * m_shared * 4).unwrap();
+        let ref_xq = ctx.alloc_buffer(max_batch * m_shared).unwrap();
+        let ref_xsc = ctx.alloc_buffer(max_batch * (m_shared / 32) * 16).unwrap();
+        let y_router = ctx.alloc_buffer(max_batch * m_router * 4).unwrap();
+        let f_ids = ctx.alloc_buffer(max_batch * n_used * 4).unwrap();
+        let f_wts = ctx.alloc_buffer(max_batch * n_used * 4).unwrap();
+        let f_out = ctx.alloc_buffer(max_batch * m_shared * 4).unwrap();
+        let f_xq = ctx.alloc_buffer(max_batch * m_shared).unwrap();
+        let f_xsc = ctx.alloc_buffer(max_batch * (m_shared / 32) * 16).unwrap();
+        let fuse_cnt = ctx.buffer_from_slice(&[0u32; 8]).unwrap();
+        for batch in 1..=max_batch {
+            if batch == 1 {
+                let x0 = bx.sub_buffer(0, k * 4).unwrap();
+                let q0 = bxq.sub_buffer(0, k).unwrap();
+                let s0 = bxsc.sub_buffer(0, (k / 32) * 16).unwrap();
+                assert!(moe
+                    .qwen4_ffn_prep(
+                        &stream,
+                        &bwr,
+                        &x0,
+                        &ref_logits,
+                        m_router as u32,
+                        &bwg,
+                        &bwu,
+                        &q0,
+                        &s0,
+                        &ref_gate,
+                        &ref_up,
+                        k as u32,
+                        m_shared as u32,
+                        m_shared as u32,
+                        rb,
+                    )
+                    .unwrap());
+                moe.moe_topk_swiglu_q8(
+                    &stream,
+                    &ref_logits,
+                    &ref_ids,
+                    &ref_wts,
+                    n_exp as u32,
+                    n_used as u32,
+                    1.0,
+                    &ref_gate,
+                    &ref_up,
+                    &ref_out,
+                    &ref_xq,
+                    &ref_xsc,
+                    m_shared as u32,
+                )
+                .unwrap();
+            } else {
+                kernels
+                    .qmv(
+                        HipWType::F32,
+                        &stream,
+                        &bwr,
+                        &bx,
+                        &bxq,
+                        &bxsc,
+                        &ref_logits,
+                        k as u32,
+                        m_router as u32,
+                        batch as u32,
+                    )
+                    .unwrap();
+                kernels
+                    .qmv(
+                        HipWType::Q8_0,
+                        &stream,
+                        &bwg,
+                        &bx,
+                        &bxq,
+                        &bxsc,
+                        &ref_gate,
+                        k as u32,
+                        m_shared as u32,
+                        batch as u32,
+                    )
+                    .unwrap();
+                kernels
+                    .qmv(
+                        HipWType::Q8_0,
+                        &stream,
+                        &bwu,
+                        &bx,
+                        &bxq,
+                        &bxsc,
+                        &ref_up,
+                        k as u32,
+                        m_shared as u32,
+                        batch as u32,
+                    )
+                    .unwrap();
+                moe.moe_topk_softmax(
+                    &stream,
+                    &ref_logits,
+                    &ref_ids,
+                    &ref_wts,
+                    n_exp as u32,
+                    n_used as u32,
+                    1.0,
+                    None,
+                    batch as u32,
+                )
+                .unwrap();
+                ops.swiglu_q8(&stream, &ref_gate, &ref_up, &ref_out, &ref_xq, &ref_xsc, (batch * m_shared) as u32)
+                    .unwrap();
+            }
+            let fused = moe
+                .qwen4_ffn_prep_topk_swiglu_q8(
+                    &stream,
+                    &bwr,
+                    &bx,
+                    &y_router,
+                    &bwg,
+                    &bwu,
+                    &bxq,
+                    &bxsc,
+                    &f_ids,
+                    &f_wts,
+                    &fuse_cnt,
+                    &f_out,
+                    &f_xq,
+                    &f_xsc,
+                    batch as u32,
+                    n_exp as u32,
+                    m_router as u32,
+                    m_shared as u32,
+                    m_shared as u32,
+                    n_used as u32,
+                    1.0,
+                    k as u32,
+                    rb,
+                )
+                .unwrap();
+            assert!(fused, "fused kernel rejected batch {batch}");
+            stream.synchronize().unwrap();
+            let mut ri = vec![0u32; batch * n_used];
+            let mut fi = vec![0u32; batch * n_used];
+            ref_ids.download_at(0, bytemuck::cast_slice_mut(&mut ri)).unwrap();
+            f_ids.download_at(0, bytemuck::cast_slice_mut(&mut fi)).unwrap();
+            assert_eq!(ri, fi, "ids differ at batch {batch}");
+            let mut rw = vec![0f32; batch * n_used];
+            let mut fw = vec![0f32; batch * n_used];
+            ref_wts.download_at(0, bytemuck::cast_slice_mut(&mut rw)).unwrap();
+            f_wts.download_at(0, bytemuck::cast_slice_mut(&mut fw)).unwrap();
+            assert_eq!(
+                rw.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                fw.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "weights differ at batch {batch}"
+            );
+            let mut ro = vec![0f32; batch * m_shared];
+            let mut fo = vec![0f32; batch * m_shared];
+            ref_out.download_at(0, bytemuck::cast_slice_mut(&mut ro)).unwrap();
+            f_out.download_at(0, bytemuck::cast_slice_mut(&mut fo)).unwrap();
+            assert_eq!(
+                ro.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                fo.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "swiglu out differs at batch {batch}"
+            );
+            let mut rq = vec![0u8; batch * m_shared];
+            let mut fq = vec![0u8; batch * m_shared];
+            ref_xq.download_at(0, &mut rq).unwrap();
+            f_xq.download_at(0, &mut fq).unwrap();
+            assert_eq!(rq, fq, "xq differs at batch {batch}");
+            let mut rs = vec![0u8; batch * (m_shared / 32) * 16];
+            let mut fs = vec![0u8; batch * (m_shared / 32) * 16];
+            ref_xsc.download_at(0, &mut rs).unwrap();
+            f_xsc.download_at(0, &mut fs).unwrap();
+            assert_eq!(rs, fs, "xsc differs at batch {batch}");
+            let mut cnt = vec![0u32; 8];
+            fuse_cnt.download(bytemuck::cast_slice_mut(&mut cnt)).unwrap();
+            assert!(cnt.iter().all(|&v| v == 0), "fuse_cnt not reset at batch {batch}: {cnt:?}");
         }
     }
 
@@ -4852,9 +5112,9 @@ mod tests {
             stream.synchronize().unwrap();
             let mut n8 = vec![0f32; ntok * nh * hd];
             b8.download(bytemuck::cast_slice_mut(&mut n8)).unwrap();
-            for (i, (a, b)) in n.iter().zip(&n8).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "gqa8 vs gqa4 q8={q8} bit mismatch at {i}: {a} vs {b}");
-            }
+            // GQA8 packs Q/K into half2 with v_dot2_f32_f16 (non-bitwise; GQA4 fallback stays exact).
+            let maxdiff_g8 = n.iter().zip(&n8).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(maxdiff_g8 < 2e-4, "gqa8 vs gqa4 q8={q8} maxdiff {maxdiff_g8}");
             let maxdiff8 = o.iter().zip(&n8).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(maxdiff8 < 2e-4, "gqa8 q8={q8} maxdiff {maxdiff8}");
         }

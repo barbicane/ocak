@@ -1434,5 +1434,77 @@ PR #165 merged upstream as `c660f83`; local `qwen4-hip` was fast-forwarded to `o
 - **Next targets**: push the rebased follow-ups (`4bf5e5b` opt-in 4-draft verify, `e377130` expert
   cache slack fill) as a new PR; default 2-draft decode totals 1626.3 / 1639.7 ms at 512/128 and
   5665.3 / 5855.3 ms at 6200/128 (env4 + EMA 0.5: 1340.9 / 1395.6 and 5257.2 / 5518.1 ms); sparse
-  remainder 542 vs VK 461 ms (blocked on GQA8 177 VGPR; split-attend tiled variant tried and
-  reverted); DeltaNet ~1.05x VK (leave); Q4_K gap ~27 ms (low upside).
+  GQA8 now 496 IQ4 / 488 IQ3 ms vs VK 461 ms (127 VGPR, packed half2 Q/K + `v_dot2_f32_f16`),
+  ~35 ms remainder; DeltaNet ~1.05x VK (leave); Q4_K gap ~27 ms (low upside).
+
+### Sparse GQA8: packed half2 Q/K with `v_dot2_f32_f16` (127 VGPR)
+
+- `qwen4_attn_sparse_split_gqa8_f32` (`moe_ops.rs`) now pre-scales Q and packs it as half2
+  (32 VGPRs instead of 64), packs the dequantized K row as half2, and accumulates the score with
+  `v_dot2_f32_f16` into fp32; V and the online-softmax accumulators stay f32. The wave-uniform
+  `m`/`l` scalars are kept in SGPRs with `__hip_readfirstlane`.
+- **Resources (gfx1030/gfx1031, `-O3`)**: **127 VGPR**, 0 scratch spills (was 177 VGPR, 1 wave/SIMD);
+  now 2 waves/SIMD (8 waves/CU). `gfx1010`/`gfx1013` lack `v_dot2_f32_f16` and use the same packed
+  operands through unpacked FMA (still 127 VGPR, 0 spills; compile-checked). `gfx1100` 120 VGPR,
+  `gfx1200` 130 VGPR, 0 spills.
+- **Non-bitwise tolerance**: GQA8 no longer bitwise-matches GQA4. `hip_qwen4_attn_sparse_gqa4_matches_split`
+  checks `<2e-4` vs GQA4 and split; measured maxdiff 3.2e-5 (f32 KV) / 4.1e-5 (Q8 KV). GQA4 and the
+  split kernel remain bitwise-compatible; `OCAK_QWEN4_SPARSE_ATTN_GQA8=0` restores exact GQA4.
+- **Measured (660-call 6264-token prefill kernel profile, event timing, 6200/128 bench)**:
+  IQ4 sparse **495.7-496.5 ms** (was 542.1 ms, -8.4%); IQ3 **487.8 ms** (was 535.6 ms, -8.9%).
+  IQ4 6200 prefill wall 4.90-4.94 s / IQ3 4.80 s. Remaining gap to VK sparse 461 ms: ~35 ms.
+- **Validation**: fmt / clippy-1.97 / no-default clean; `ocak-hip` 67/9; `ocak-engine` 292/57;
+  IQ3 + IQ4 parity `PARITY OK`; `qwen4_hip_mtp_check` `maxdiff 0.0000`, 45/60, `HIP MTP CHECK OK`.
+
+### Fused FFN preamble + top-k + shared SwiGLU/Q8
+
+- New `qwen4_ffn_prep_topk_swiglu_q8_f32` (`moe_ops.rs`) replaces `qwen4_ffn_prep_f32` followed by
+  `moe_topk_swiglu_q8` for single-token decode/draft (`batch=1`) and short verify batches
+  (`batch=2..5`) in `ffn_dev_for`/`ffn_batch_dev`. Gated by `decode_fuse_enabled()`
+  (`OCAK_QWEN4_DECODE_FUSE=0` restores the exact unfused launches).
+- Router row blocks (4 rows/block, 128 threads) compute the F32 logits; the last router block per
+  token (atomic counter `ffn_fuse_cnt`, reset in-kernel) runs the exact top-k selection over eight
+  logical warps using four physical warps. Shared-expert blocks (`m_shared/32`) compute gate+up
+  Q8_0 dot products in pairs with the same `dqi32_moe_q8_0`/`sdot4` order, combine SwiGLU in LDS,
+  and quantize through `warp_quant_q8_block`, so no `gate`/`up` intermediate F32 buffers are written
+  to global memory. Router logits remain in the small scratch buffer for the last-block top-k.
+- **Bitwise test**: `hip_qwen4_ffn_prep_topk_swiglu_q8_matches_unfused` checks ids, weights bits,
+  `sh_x` bits, `sh_xq` and `sh_xsc` across batches 1..5 (batch 1 against `qwen4_ffn_prep` +
+  `moe_topk_swiglu_q8`; batches 2..5 against `qmv` F32/Q8_0 + `moe_topk_softmax` + `swiglu_q8`),
+  and checks counters reset to 0. All match bitwise. Batch-1 GPU-event microbench: fused 15.1 us vs
+  unfused 19.1 us (-21%).
+- **Measured (graphed 512/128 IQ4, event profile, two interleaved runs default vs
+  `OCAK_QWEN4_DECODE_FUSE=0`)**: `hipGraph:verify_batch2` **568.2 / 570.2 ms** vs 581.8 / 582.1
+  (-13 ms, -2.2%); `hipGraph:verify_batch3` **492.6 / 492.2 ms** vs 502.2 / 501.5 (-9.5 ms, -1.9%);
+  `hipGraph:draft` 118.0 / 118.1 vs 118.0 / 118.0 (unchanged); `hipGraph:layers` 14.2 / 14.3 vs
+  14.6 / 15.3 ms (noise).
+- **Validation**: fmt / clippy-1.97 / no-default clean; `ocak-hip` 68 passed / 9 ignored;
+  `ocak-engine` 292 passed / 57 ignored; IQ3 + IQ4 parity `PARITY OK`; MTP check `maxdiff 0.0000`,
+  45/60, `HIP MTP CHECK OK` (default and `OCAK_QWEN4_DECODE_FUSE=0`).
+
+### Dense Q5_K FP16 dot-product prefill (`qmm_q5_k_f16dot`)
+
+- New `qmm_q5_k_f16dot` (`kernels.rs`) for dense Q5_K prefill matmuls: BM=256 rows, BN=128 tokens,
+  BK=32, 512 threads (TM=8 x TN=8). F32 activations are converted once per 256-row tile into half2
+  LDS; Q5_K blocks are unpacked once per tile into half2 LDS via `v_pk_fma_f16`
+  (`d_h*q_h - m_h`, scale/min loaded once per 16 weights); scores accumulate with
+  `v_dot2_f32_f16` into FP32 accumulators. Next-block raw global loads are prefetched into registers
+  while the current block computes. LDS 24 KiB/block; 122 VGPR, 0 spills on gfx1030.
+- **Dispatch / fallback**: `OCAK_HIP_QMM_Q5K_F16` default on; `=0` restores the exact sdot4
+  `qmm_q5_k`. Enabled when `batch >= 256 && m >= 4096 && k % 32 == 0`; smaller batches (including
+  verify `2..5` and `64..255` prefill) and `m < 4096` stay on the bitwise path, where the FP16
+  kernel measured slower. `gfx1012`/`gfx1031` raw and `gfx1100` portable are compile-checked.
+- **Accuracy**: `hip_qmm_q5_k_f16_matches_reference` checks random Q5_K weights across k=2048
+  m=512/2048/8192/12288 batches 64..1024 and k=4096 m=2048; relative maxdiff `<5e-3` (absolute
+  `<=1e-2 + 5e-3*max_ref`). Non-bitwise; old path remains the exact fallback.
+- **Measured (gfx1030 GPU events, Qwen4 shapes)**:
+  - Main `attn_qkv_gate` shape k=2048, m=12288, batch=1024: 2.731 -> **2.555 ms** (1.069x);
+    m=8192, batch=1024 1.824 -> **1.690 ms** (1.079x); m=512, batch=1024 0.201 -> **0.174 ms**
+    (1.16x).
+  - 6200 prefill kernel profile: IQ4 `qmm_q5_k` total 516.3 -> **494.4 ms** (483.4 new + 11.0 old
+    last chunk, -4.2%); IQ3 402.1 -> **391.7 ms** (257.6 new + 134.1 old, -2.6%). Single-run
+    prefill wall is noisy: IQ4 1251 vs 1191 tok/s favorable run, IQ3 1297-1300 vs 1318-1303 tok/s
+    within noise; use the kernel profile for the comparison.
+- **Validation**: fmt / clippy-1.97 / no-default clean; `ocak-hip` 69 passed / 9 ignored;
+  `ocak-engine` 292 passed / 57 ignored; IQ3 + IQ4 parity `PARITY OK`; MTP check `maxdiff 0.0000`,
+  45/60, `HIP MTP CHECK OK`.

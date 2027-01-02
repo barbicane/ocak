@@ -3017,6 +3017,213 @@ void qwen4_ffn_prep_f32(
     if (tid == 0u && row < m) yy[row] = acc;
 }
 
+// Per-logical-warp winner for the 256-expert top-k scan, matching `moe_topk_softmax_f32`.
+__device__ __forceinline__ void qwen4_topk_warp_pick(
+    bool alive, float v, u32 logical_warp,
+    float& smax, u32& widx, u32& wkind
+) {
+    unsigned long long any_alive = __ballot(alive);
+    widx = 0xFFFFFFFFu;
+    smax = 0.0f;
+    wkind = 0u;
+    if (any_alive != 0ULL) {
+        bool is_num = alive && !is_nan_f32(v);
+        unsigned long long any_num = __ballot(is_num);
+        if (any_num != 0ULL) {
+            u32 first_lane = (u32)(__ffsll((unsigned long long int)any_num) - 1);
+            float fallback = __shfl(v, (int)first_lane, 32);
+            float cur = is_num ? v : fallback;
+            smax = cur;
+            for (int off = 16; off > 0; off >>= 1) smax = fmaxf(smax, __shfl_xor(smax, off, 32));
+            unsigned long long eq = __ballot(is_num && cur == smax);
+            widx = logical_warp * 32u + (u32)(__ffsll((unsigned long long int)eq) - 1);
+            wkind = 2u;
+        } else {
+            widx = logical_warp * 32u + (u32)(__ffsll((unsigned long long int)any_alive) - 1);
+            wkind = 1u;
+        }
+    }
+}
+
+// Qwen4 FFN preamble + router top-k softmax + shared-expert SwiGLU/Q8 in one launch.
+// Router blocks (4 rows/warp-block) write logits and the last block per token runs the exact
+// `moe_topk_softmax_f32` selection; shared blocks (4 warps, 32 rows/block) keep gate/up in LDS
+// and emit the same `swiglu_q8_f32` output, xq and xsc, bit-identical to the unfused sequence.
+// Grid: (blocks_router + blocks_shared, batch, 1), Block: (32, 4, 1).
+extern "C" __global__ __launch_bounds__(128)
+void qwen4_ffn_prep_topk_swiglu_q8_f32(
+    const float* __restrict__ w_router,
+    const float* __restrict__ x_f32,
+    float* __restrict__ y_router,
+    const u32* __restrict__ w_gate,
+    const u32* __restrict__ w_up,
+    const u32x4* __restrict__ xq4,
+    const f32x4* __restrict__ xsc,
+    u32* __restrict__ ids,
+    float* __restrict__ weights,
+    u32* __restrict__ fuse_cnt,
+    float* __restrict__ sh_out,
+    u32* __restrict__ sh_xq,
+    f32x4* __restrict__ sh_xsc,
+    u32 m_router,
+    u32 m_shared,
+    u32 n_used,
+    float scale,
+    u32 k,
+    u32 q8_row_bytes,
+    u32 blocks_router
+) {
+    u32 lane = threadIdx.x;
+    u32 warp = threadIdx.y;
+    u32 lid = warp * 32u + lane;
+    u32 bid = blockIdx.x;
+    u32 b = blockIdx.y;
+    __shared__ float sgu[32];
+    __shared__ u32 is_last;
+    __shared__ float sl[256];
+    __shared__ float wv[8];
+    __shared__ u32 wi[8];
+    __shared__ u32 wk[8];
+    __shared__ u32 best_idx;
+    __shared__ u32 sel_id[256];
+    __shared__ float sel_lg[256];
+    if (bid < blocks_router) {
+        u32 row = bid * 4u + warp;
+        float acc = 0.0f;
+        if (row < m_router) {
+            const float* wr = w_router + (u64)row * k;
+            const float* xb = x_f32 + (u64)b * k;
+            u32 i = lane;
+            for (; i + 224u < k; i += 256u) {
+                float wvv[8];
+                #pragma unroll
+                for (u32 j = 0u; j < 8u; j++) wvv[j] = wr[i + 32u * j];
+                #pragma unroll
+                for (u32 j = 0u; j < 8u; j++) acc = __fmaf_rn(wvv[j], xb[i + 32u * j], acc);
+            }
+            for (; i < k; i += 32u) acc = __fmaf_rn(wr[i], xb[i], acc);
+        }
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+        if (lane == 0u && row < m_router) y_router[(u64)b * m_router + row] = acc;
+        __threadfence();
+        lds_barrier();
+        if (lid == 0u) {
+            u32 old = atomicAdd(&fuse_cnt[b], 1u);
+            is_last = (old + 1u == blocks_router) ? 1u : 0u;
+            if (is_last != 0u) fuse_cnt[b] = 0u;
+        }
+        lds_barrier();
+        if (is_last == 0u) return;
+        __threadfence();
+        u32 g0 = warp * 2u;
+        u32 g1 = g0 + 1u;
+        u32 e0 = g0 * 32u + lane;
+        u32 e1 = g1 * 32u + lane;
+        bool alive0 = e0 < m_router;
+        bool alive1 = e1 < m_router;
+        float v0 = 0.0f;
+        float v1 = 0.0f;
+        if (alive0) {
+            v0 = y_router[(u64)b * m_router + e0];
+            sl[e0] = v0;
+        }
+        if (alive1) {
+            v1 = y_router[(u64)b * m_router + e1];
+            sl[e1] = v1;
+        }
+        for (u32 kk = 0u; kk < n_used; kk++) {
+            float smax0, smax1;
+            u32 widx0, widx1, wkind0, wkind1;
+            qwen4_topk_warp_pick(alive0, v0, g0, smax0, widx0, wkind0);
+            qwen4_topk_warp_pick(alive1, v1, g1, smax1, widx1, wkind1);
+            if (lane == 0u) {
+                wv[g0] = smax0; wi[g0] = widx0; wk[g0] = wkind0;
+                wv[g1] = smax1; wi[g1] = widx1; wk[g1] = wkind1;
+            }
+            lds_barrier();
+            if (lid == 0u) {
+                float mv = 0.0f;
+                u32 mi = 0xFFFFFFFFu;
+                u32 mk = 0u;
+                for (u32 w = 0u; w < 8u; w++) {
+                    u32 ck = wk[w];
+                    if (ck == 0u) continue;
+                    u32 ci = wi[w];
+                    float cv = wv[w];
+                    bool better = (ck > mk)
+                        || (ck == mk && ((ck == 2u) ? ((cv > mv) || (cv == mv && ci < mi)) : (ci < mi)));
+                    if (better) {
+                        mk = ck;
+                        mv = cv;
+                        mi = ci;
+                    }
+                }
+                best_idx = mi;
+                ids[(u64)b * n_used + kk] = mi;
+                sel_id[kk] = mi;
+                sel_lg[kk] = sl[mi];
+            }
+            lds_barrier();
+            u32 bi = best_idx;
+            if (e0 == bi) alive0 = false;
+            if (e1 == bi) alive1 = false;
+        }
+        if (lid < n_used) {
+            float mx = sel_lg[0];
+            float wsum = 0.0f;
+            for (u32 kk = 0u; kk < n_used; kk++) wsum += expf(sel_lg[kk] - mx);
+            weights[(u64)b * n_used + lid] = expf(sel_lg[lid] - mx) / wsum * scale;
+        }
+        return;
+    }
+    u32 sb = bid - blocks_router;
+    u32 row_base = sb * 32u;
+    u32 kblocks = k >> 5;
+    const u32x4* xq_tok = xq4 + (u64)b * kblocks * 2u;
+    const f32x4* xsc_tok = xsc + (u64)b * kblocks;
+    #pragma unroll 1
+    for (u32 r = 0u; r < 8u; r++) {
+        u32 row_local = warp * 8u + r;
+        u32 row = row_base + row_local;
+        float ag = 0.0f;
+        float au = 0.0f;
+        if (row < m_shared) {
+            u32 rb = row * q8_row_bytes;
+            for (u32 blk = lane; blk < kblocks; blk += 32u) {
+                u32 qg[8]; float dg;
+                u32 qu[8]; float du;
+                dqi32_moe_q8_0(w_gate, rb, blk, qg, dg);
+                dqi32_moe_q8_0(w_up, rb, blk, qu, du);
+                u32x4 xa = xq_tok[blk * 2u];
+                u32x4 xc = xq_tok[blk * 2u + 1u];
+                i32 sg = sdot4_zero(qg[0], xa.x);
+                sg = sdot4(qg[1], xa.y, sg); sg = sdot4(qg[2], xa.z, sg); sg = sdot4(qg[3], xa.w, sg);
+                sg = sdot4(qg[4], xc.x, sg); sg = sdot4(qg[5], xc.y, sg); sg = sdot4(qg[6], xc.z, sg); sg = sdot4(qg[7], xc.w, sg);
+                i32 su = sdot4_zero(qu[0], xa.x);
+                su = sdot4(qu[1], xa.y, su); su = sdot4(qu[2], xa.z, su); su = sdot4(qu[3], xa.w, su);
+                su = sdot4(qu[4], xc.x, su); su = sdot4(qu[5], xc.y, su); su = sdot4(qu[6], xc.z, su); su = sdot4(qu[7], xc.w, su);
+                ag = __fmaf_rn(dg * xsc_tok[blk].x, (float)sg, ag);
+                au = __fmaf_rn(du * xsc_tok[blk].x, (float)su, au);
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            ag += __shfl_xor(ag, off, 32);
+            au += __shfl_xor(au, off, 32);
+        }
+        if (lane == 0u && row < m_shared) {
+            float g = ag;
+            sgu[row_local] = (g / (1.0f + __expf(-g))) * au;
+        }
+    }
+    lds_barrier();
+    if (warp == 0u) {
+        float vv = sgu[lane];
+        sh_out[(u64)b * m_shared + row_base + lane] = vv;
+        u32 blk = b * (m_shared >> 5) + sb;
+        warp_quant_q8_block(vv, lane, blk, sh_xq, sh_xsc);
+    }
+}
+
 __device__ __forceinline__ void dqi32_moe_nvfp4(
     const u32* __restrict__ w32, u32 rb, u32 blk, u32 q[8], float& d0_out, float& d1_out
 ) {
@@ -5757,6 +5964,8 @@ void qwen4_attn_sparse_split_gqa4_f32(
 
 // 8-heads-per-warp variant of the register-GQA sparse split kernel: one 32-thread warp owns
 // all 8 query heads of a KV group, so each K/V row is decoded once instead of once per warp.
+// Q and K are packed as half2 for LDS-free v_dot2_f32_f16 (<=128 VGPR, 2 waves/SIMD on gfx1030);
+// `OCAK_QWEN4_SPARSE_ATTN_GQA8=0` restores the exact f32 GQA4 kernel.
 // Writes the same unnormalized per-(head, split) partial layout for the merge kernel.
 extern "C" __global__ __launch_bounds__(32)
 void qwen4_attn_sparse_split_gqa8_f32(
@@ -5797,8 +6006,8 @@ void qwen4_attn_sparse_split_gqa8_f32(
     u32 head_lo = kvh * group + gbase;
     u32 head_hi = kvh * group + grp_hi;
     if (head_lo >= head_hi) return;
-    // Lane l owns dims 4*l..4*l+3 and (128 + 4*l)..+3.
-    float qv[8][2][4];
+    // Lane l owns dims 4*l..4*l+3 and (128 + 4*l)..+3. Q is pre-scaled and packed in half2.
+    u32 qh[8][2][2];
     #pragma unroll
     for (u32 g = 0u; g < 8u; g++) {
         u32 h = head_lo + g;
@@ -5808,9 +6017,11 @@ void qwen4_attn_sparse_split_gqa8_f32(
         for (u32 j = 0u; j < 2u; j++) {
             u32 w = lane + j * 32u;
             #pragma unroll
-            for (u32 k = 0u; k < 4u; k++) {
-                u32 d = 4u * w + k;
-                qv[g][j][k] = (live && d < hd) ? qp[d] * scale : 0.0f;
+            for (u32 kp = 0u; kp < 2u; kp++) {
+                u32 d0q = 4u * w + kp * 2u;
+                float a = (live && d0q < hd) ? qp[d0q] * scale : 0.0f;
+                float b = (live && d0q + 1u < hd) ? qp[d0q + 1u] * scale : 0.0f;
+                qh[g][j][kp] = pack_f16x2(a, b);
             }
         }
     }
@@ -5835,7 +6046,8 @@ void qwen4_attn_sparse_split_gqa8_f32(
         u64 qbase = (u64)p * row_words * 9u;
         const float* kp = kvk + ((u64)p * n_kv + kvh) * hd;
         const float* vp = kvv + ((u64)p * n_kv + kvh) * hd;
-        float kval[2][4];
+        // K is packed in half2 for the dot2 path; V stays f32 for the accumulator updates.
+        u32 kh[2][2];
         float vval[2][4];
         #pragma unroll
         for (u32 j = 0u; j < 2u; j++) {
@@ -5851,24 +6063,35 @@ void qwen4_attn_sparse_split_gqa8_f32(
                     float dv = __uint_as_float(((const u32*)kvv)[b + 8u]);
                     #pragma unroll
                     for (u32 k = 0u; k < 4u; k++) {
-                        float fk = (float)(i32)(i8)((wk >> (8u * k)) & 0xFFu) * dk;
                         float fv = (float)(i32)(i8)((wv >> (8u * k)) & 0xFFu) * dv;
-                        kval[j][k] = (d0w + k < hd) ? fk : 0.0f;
                         vval[j][k] = (d0w + k < hd) ? fv : 0.0f;
+                    }
+                    #pragma unroll
+                    for (u32 kp = 0u; kp < 2u; kp++) {
+                        float f0 = (float)(i32)(i8)((wk >> (8u * (2u * kp))) & 0xFFu) * dk;
+                        float f1 = (float)(i32)(i8)((wk >> (8u * (2u * kp + 1u))) & 0xFFu) * dk;
+                        f0 = (d0w + 2u * kp < hd) ? f0 : 0.0f;
+                        f1 = (d0w + 2u * kp + 1u < hd) ? f1 : 0.0f;
+                        kh[j][kp] = pack_f16x2(f0, f1);
                     }
                 } else {
                     #pragma unroll
-                    for (u32 k = 0u; k < 4u; k++) {
-                        kval[j][k] = 0.0f;
-                        vval[j][k] = 0.0f;
-                    }
+                    for (u32 kp = 0u; kp < 2u; kp++) kh[j][kp] = 0u;
+                    #pragma unroll
+                    for (u32 k = 0u; k < 4u; k++) vval[j][k] = 0.0f;
                 }
             } else {
                 #pragma unroll
                 for (u32 k = 0u; k < 4u; k++) {
                     u32 d = d0w + k;
-                    kval[j][k] = (d < hd) ? kp[d] : 0.0f;
                     vval[j][k] = (d < hd) ? vp[d] : 0.0f;
+                }
+                #pragma unroll
+                for (u32 kk = 0u; kk < 2u; kk++) {
+                    u32 d = d0w + 2u * kk;
+                    float f0 = (d < hd) ? kp[d] : 0.0f;
+                    float f1 = (d + 1u < hd) ? kp[d + 1u] : 0.0f;
+                    kh[j][kk] = pack_f16x2(f0, f1);
                 }
             }
         }
@@ -5879,13 +6102,25 @@ void qwen4_attn_sparse_split_gqa8_f32(
                 #pragma unroll
                 for (u32 j = 0u; j < 2u; j++) {
                     #pragma unroll
-                    for (u32 k = 0u; k < 4u; k++) part = __fmaf_rn(qv[g][j][k], kval[j][k], part);
+                    for (u32 kp_q = 0u; kp_q < 2u; kp_q++) {
+#if defined(__gfx1010__) || defined(__gfx1013__)
+                        // RDNA1 parts without v_dot2_f32_f16: same half2 operands, unpacked FMA.
+                        u32 qpk = qh[g][j][kp_q];
+                        u32 kpk = kh[j][kp_q];
+                        asm volatile("" : "+v"(qpk), "+v"(kpk));
+                        part = __fmaf_rn(f16_to_f32((u16)(qpk & 0xFFFFu)), f16_to_f32((u16)(kpk & 0xFFFFu)), part);
+                        part = __fmaf_rn(f16_to_f32((u16)(qpk >> 16u)), f16_to_f32((u16)(kpk >> 16u)), part);
+#else
+                        asm("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(part) : "v"(qh[g][j][kp_q]), "v"(kh[j][kp_q]));
+#endif
+                    }
                 }
                 float s = wave32_sum_f32(part);
-                float m_new = fmaxf(m[g], s);
+                // Wave-reduced softmax scalars are uniform: keep m/l in SGPRs to cap VGPRs at <=128.
+                float m_new = __hip_readfirstlane(fmaxf(m[g], s));
                 float alpha = __expf(m[g] - m_new);
                 float pe = __expf(s - m_new);
-                l[g] = l[g] * alpha + pe;
+                l[g] = __hip_readfirstlane(l[g] * alpha + pe);
                 #pragma unroll
                 for (u32 j = 0u; j < 2u; j++) {
                     #pragma unroll
@@ -6003,6 +6238,7 @@ pub struct HipMoeOps {
     qmv1_q6_k_sw8: HipFunction,
     qmv1_q6_k_sw16: HipFunction,
     qwen4_ffn_prep_f32: HipFunction,
+    qwen4_ffn_prep_topk_swiglu_q8_f32: HipFunction,
     qwen4_sh_down_dotsig_f32: HipFunction,
     idx_store_raw_f32: HipFunction,
     idx_pool_f32: HipFunction,
@@ -6125,6 +6361,7 @@ impl HipMoeOps {
             qmv1_q6_k_sw8: module.function("qmv1_q6_k_sw8")?,
             qmv1_q6_k_sw16: module.function("qmv1_q6_k_sw16")?,
             qwen4_ffn_prep_f32: module.function("qwen4_ffn_prep_f32")?,
+            qwen4_ffn_prep_topk_swiglu_q8_f32: module.function("qwen4_ffn_prep_topk_swiglu_q8_f32")?,
             qwen4_sh_down_dotsig_f32: module.function("qwen4_sh_down_dotsig_f32")?,
             idx_store_raw_f32: module.function("idx_store_raw_f32")?,
             idx_pool_f32: module.function("idx_pool_f32")?,
@@ -7935,6 +8172,110 @@ impl HipMoeOps {
         unsafe {
             self.qwen4_ffn_prep_f32
                 .launch(stream, (blocks_router + blocks_gate + blocks_up, 1, 1), (32, 4, 1), 0, &mut params)
+        }?;
+        Ok(true)
+    }
+
+    /// Fused Qwen4 FFN preamble + router top-k + shared-expert SwiGLU/Q8. Bit-identical to
+    /// `qwen4_ffn_prep_f32` + `moe_topk_swiglu_q8` for batch 1 (and the short-batch `qmv` sequence
+    /// for batch 2..=5); returns Ok(false) when its geometry or buffers do not apply.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_ffn_prep_topk_swiglu_q8(
+        &self,
+        stream: &HipStream,
+        w_router: &HipBuffer,
+        x_f32: &HipBuffer,
+        y_router: &HipBuffer,
+        w_gate: &HipBuffer,
+        w_up: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        ids: &HipBuffer,
+        weights: &HipBuffer,
+        fuse_cnt: &HipBuffer,
+        sh_out: &HipBuffer,
+        sh_xq: &HipBuffer,
+        sh_xsc: &HipBuffer,
+        batch: u32,
+        n_exp: u32,
+        m_router: u32,
+        m_gate: u32,
+        m_up: u32,
+        n_used: u32,
+        scale: f32,
+        k: u32,
+        q8_row_bytes: u32,
+    ) -> Result<bool, HipError> {
+        if batch == 0
+            || batch > 5
+            || k == 0
+            || !k.is_multiple_of(32)
+            || q8_row_bytes == 0
+            || m_router != n_exp
+            || m_router == 0
+            || m_router > 256
+            || m_gate == 0
+            || m_gate != m_up
+            || !m_gate.is_multiple_of(32)
+            || n_used == 0
+            || n_used > 8
+            || n_used > n_exp
+        {
+            return Ok(false);
+        }
+        let blocks_router = m_router.div_ceil(4);
+        let blocks_shared = m_gate / 32;
+        let need_logits = batch as usize * m_router as usize * 4;
+        let need_sh = batch as usize * m_gate as usize;
+        let need_xsc = (need_sh / 32) * 16;
+        if y_router.size() < need_logits
+            || sh_out.size() < need_sh * 4
+            || sh_xq.size() < need_sh
+            || sh_xsc.size() < need_xsc
+            || fuse_cnt.size() < batch as usize * 4
+        {
+            return Ok(false);
+        }
+        let mut wr = w_router.as_device_ptr();
+        let mut xp = x_f32.as_device_ptr();
+        let mut yr = y_router.as_device_ptr();
+        let mut wg = w_gate.as_device_ptr();
+        let mut wu = w_up.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut ip = ids.as_device_ptr();
+        let mut wp = weights.as_device_ptr();
+        let mut cp = fuse_cnt.as_device_ptr();
+        let mut op = sh_out.as_device_ptr();
+        let mut oq = sh_xq.as_device_ptr();
+        let mut os = sh_xsc.as_device_ptr();
+        let (mut mr, mut ms, mut nu, mut sc) = (m_router, m_gate, n_used, scale);
+        let (mut kk, mut rb, mut br) = (k, q8_row_bytes, blocks_router);
+        let mut params: [*mut c_void; 20] = [
+            &mut wr as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut yr as *mut _ as *mut c_void,
+            &mut wg as *mut _ as *mut c_void,
+            &mut wu as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut cp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut oq as *mut _ as *mut c_void,
+            &mut os as *mut _ as *mut c_void,
+            &mut mr as *mut _ as *mut c_void,
+            &mut ms as *mut _ as *mut c_void,
+            &mut nu as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+            &mut kk as *mut _ as *mut c_void,
+            &mut rb as *mut _ as *mut c_void,
+            &mut br as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.qwen4_ffn_prep_topk_swiglu_q8_f32
+                .launch(stream, (blocks_router + blocks_shared, batch, 1), (32, 4, 1), 0, &mut params)
         }?;
         Ok(true)
     }

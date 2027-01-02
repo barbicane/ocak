@@ -1215,6 +1215,8 @@ pub struct Qwen4HipExec {
     sh_x: HipBuffer,
     sh_xq: HipBuffer,
     sh_xsc: HipBuffer,
+    /// Per-token completion counters for the fused FFN preamble kernel (reset by its last block).
+    ffn_fuse_cnt: HipBuffer,
     // Device PLE scratch: emb (n_embd), key/keyn/qn/g/nrm (hc*n_embd), value (n_embd).
     ple_emb: HipBuffer,
     ple_key_buf: HipBuffer,
@@ -2176,6 +2178,7 @@ impl Qwen4HipExec {
         let sh_x = mk_f32(sh)?;
         let sh_xq = ctx.alloc_buffer(sh.max(256)).map_err(map_e)?;
         let sh_xsc = ctx.alloc_buffer((sh / 32 + 1) * 16).map_err(map_e)?;
+        let ffn_fuse_cnt = ctx.buffer_from_slice(&[0u32; 8]).map_err(map_e)?;
         let ple_emb = mk_f32(n_embd)?;
         let ple_key_buf = mk_f32(ch)?;
         let ple_keyn_buf = mk_f32(ch)?;
@@ -2902,6 +2905,7 @@ impl Qwen4HipExec {
             sh_x,
             sh_xq,
             sh_xsc,
+            ffn_fuse_cnt,
             ple_emb,
             ple_key_buf,
             ple_keyn_buf,
@@ -5875,24 +5879,63 @@ impl Qwen4HipExec {
             .map_err(be)?;
         let router = f.router.as_ref().unwrap();
         // hc_mix_batch_dev already wrote the Q8 form of cur_batch into bxq/bxsc.
-        self.gpu_mm_launch(router, batch, &self.by)?;
-        moe.moe_topk_softmax(
-            &self.stream,
-            &self.by,
-            &sc.ids,
-            &sc.wts,
-            self.n_expert as u32,
-            self.n_used as u32,
-            1.0,
-            None,
-            batch as u32,
-        )
-        .map_err(be)?;
+        let fused_done = batch <= 5
+            && decode_fuse_enabled()
+            && router.ty == HipWType::F32
+            && f.gate_sh.ty == HipWType::Q8_0
+            && f.up_sh.ty == HipWType::Q8_0
+            && f.down_sh.ty == HipWType::Q8_0
+            && router.k == f.gate_sh.k
+            && router.k == f.up_sh.k
+            && moe
+                .qwen4_ffn_prep_topk_swiglu_q8(
+                    &self.stream,
+                    &router.buf,
+                    &self.bx,
+                    &self.by,
+                    &f.gate_sh.buf,
+                    &f.up_sh.buf,
+                    &self.bxq,
+                    &self.bxsc,
+                    &sc.ids,
+                    &sc.wts,
+                    &self.ffn_fuse_cnt,
+                    &self.sh_x,
+                    &self.sh_xq,
+                    &self.sh_xsc,
+                    batch as u32,
+                    self.n_expert as u32,
+                    router.m,
+                    f.gate_sh.m,
+                    f.up_sh.m,
+                    self.n_used as u32,
+                    1.0,
+                    router.k,
+                    HipWType::Q8_0.row_bytes(router.k),
+                )
+                .map_err(be)?;
+        if !fused_done {
+            self.gpu_mm_launch(router, batch, &self.by)?;
+            moe.moe_topk_softmax(
+                &self.stream,
+                &self.by,
+                &sc.ids,
+                &sc.wts,
+                self.n_expert as u32,
+                self.n_used as u32,
+                1.0,
+                None,
+                batch as u32,
+            )
+            .map_err(be)?;
+        }
         let n_ff = self.n_ff_sh;
         let gs_buf = self.by.sub_buffer(0, batch * n_ff * 4).map_err(be)?;
         let us_buf = self.by.sub_buffer(batch * n_ff * 4, batch * n_ff * 4).map_err(be)?;
-        self.gpu_mm_launch(&f.gate_sh, batch, &gs_buf)?;
-        self.gpu_mm_launch(&f.up_sh, batch, &us_buf)?;
+        if !fused_done {
+            self.gpu_mm_launch(&f.gate_sh, batch, &gs_buf)?;
+            self.gpu_mm_launch(&f.up_sh, batch, &us_buf)?;
+        }
         if batch < 8
             && batch * self.n_used <= crate::expert_cache::MAX_IDS_LIMIT
             && self.cache_overlap_ok(f)
@@ -5900,7 +5943,7 @@ impl Qwen4HipExec {
         {
             // Pipelined verify batch: resolve every token up front and stream all fills while the
             // shared branch and earlier tokens' matvecs run on the main stream.
-            self.routed_experts_batch_gpu_launch_overlap(moe, sc, f, gb, ub, db, batch, &gs_buf, &us_buf, gin)?;
+            self.routed_experts_batch_gpu_launch_overlap(moe, sc, f, gb, ub, db, batch, &gs_buf, &us_buf, gin, fused_done)?;
         } else if batch < 8 && self.cache_overlap_ok(f) {
             // Cache too small for all tokens at once: still overlap each token's down fill with its
             // gate/up matvecs; token 0 hides the shared-expert branch behind its gate/up copy.
@@ -5925,7 +5968,7 @@ impl Qwen4HipExec {
                         &xsc_t,
                         id_off,
                         row_off,
-                        || self.shared_ffn_batch_dev(f, batch, &gs_buf, &us_buf, gin),
+                        || self.shared_ffn_batch_dev(f, batch, &gs_buf, &us_buf, gin, fused_done),
                     )?
                 } else {
                     self.routed_experts_gpu_launch_overlap_at(
@@ -5959,18 +6002,22 @@ impl Qwen4HipExec {
                     self.stage_fill(s, k + 2)?;
                 }
             }
-            self.ops
-                .swiglu_q8(
-                    &self.stream,
-                    &gs_buf,
-                    &us_buf,
-                    &self.bx,
-                    &self.bxq,
-                    &self.bxsc,
-                    (batch * n_ff) as u32,
-                )
-                .map_err(be)?;
-            self.gpu_mm_launch(&f.down_sh, batch, &self.by)?;
+            if !fused_done {
+                self.ops
+                    .swiglu_q8(
+                        &self.stream,
+                        &gs_buf,
+                        &us_buf,
+                        &self.bx,
+                        &self.bxq,
+                        &self.bxsc,
+                        (batch * n_ff) as u32,
+                    )
+                    .map_err(be)?;
+                self.gpu_mm_launch(&f.down_sh, batch, &self.by)?;
+            } else {
+                self.gpu_mm_launch_from_x_q8(&f.down_sh, batch, &self.sh_x, &self.sh_xq, &self.sh_xsc, &self.by)?;
+            }
             self.kernels
                 .dot_sig(&self.stream, &self.cur_batch, gin, &self.sg_batch, self.n_embd as u32, batch as u32)
                 .map_err(be)?;
@@ -6291,38 +6338,73 @@ impl Qwen4HipExec {
         // launch never sees another stage's leftovers.
         self.x.copy_from_at_async(0, x_dev, 0, self.n_embd * 4, &self.stream).map_err(be)?;
         let router = f.router.as_ref().unwrap();
-        let prep_fused = router.ty == HipWType::F32
+        let prep_shape = router.ty == HipWType::F32
             && f.gate_sh.ty == HipWType::Q8_0
             && f.up_sh.ty == HipWType::Q8_0
             && router.k == f.gate_sh.k
-            && router.k == f.up_sh.k
+            && router.k == f.up_sh.k;
+        let shared_shape = prep_shape && f.down_sh.ty == HipWType::Q8_0;
+        let fused_done = shared_shape
+            && decode_fuse_enabled()
             && moe
-                .qwen4_ffn_prep(
+                .qwen4_ffn_prep_topk_swiglu_q8(
                     &self.stream,
                     &router.buf,
                     x_dev,
                     &self.gate,
-                    router.m,
                     &f.gate_sh.buf,
                     &f.up_sh.buf,
                     &self.xq,
                     &self.xsc,
-                    &self.lo,
-                    &self.xn,
-                    router.k,
+                    &sc.ids,
+                    &sc.wts,
+                    &self.ffn_fuse_cnt,
+                    &self.sh_x,
+                    &self.sh_xq,
+                    &self.sh_xsc,
+                    1,
+                    self.n_expert as u32,
+                    router.m,
                     f.gate_sh.m,
                     f.up_sh.m,
+                    self.n_used as u32,
+                    1.0,
+                    router.k,
                     HipWType::Q8_0.row_bytes(router.k),
                 )
                 .map_err(be)?;
+        let prep_fused = if fused_done {
+            true
+        } else {
+            prep_shape
+                && moe
+                    .qwen4_ffn_prep(
+                        &self.stream,
+                        &router.buf,
+                        x_dev,
+                        &self.gate,
+                        router.m,
+                        &f.gate_sh.buf,
+                        &f.up_sh.buf,
+                        &self.xq,
+                        &self.xsc,
+                        &self.lo,
+                        &self.xn,
+                        router.k,
+                        f.gate_sh.m,
+                        f.up_sh.m,
+                        HipWType::Q8_0.row_bytes(router.k),
+                    )
+                    .map_err(be)?
+        };
         if !prep_fused {
             self.mv_from_dev(router, x_dev, &self.gate)?;
             self.mv_from_dev(&f.gate_sh, x_dev, &self.lo)?;
             self.mv_from_dev(&f.up_sh, x_dev, &self.xn)?;
         }
         let q8_shared = prep_fused && f.down_sh.ty == HipWType::Q8_0;
-        let shared_done = q8_shared && decode_fuse_enabled();
-        if shared_done {
+        let shared_done = q8_shared && (fused_done || decode_fuse_enabled());
+        if shared_done && !fused_done {
             moe.moe_topk_swiglu_q8(
                 &self.stream,
                 &self.gate,
@@ -6339,7 +6421,7 @@ impl Qwen4HipExec {
                 self.n_ff_sh as u32,
             )
             .map_err(be)?;
-        } else {
+        } else if !fused_done {
             moe.moe_topk_softmax(
                 &self.stream,
                 &self.gate,
@@ -7312,18 +7394,28 @@ impl Qwen4HipExec {
 
     /// Shared-expert SwiGLU + Q8 + down + scalar gate for a short batch, using the separate overlap
     /// buffers so the routed-token cache fill can run concurrently.
-    fn shared_ffn_batch_dev(&self, f: &HipFfn, batch: usize, gs: &HipBuffer, us: &HipBuffer, gin: &HipBuffer) -> Result<(), EngineError> {
-        self.ops
-            .swiglu_q8(
-                &self.stream,
-                gs,
-                us,
-                &self.sh_x,
-                &self.sh_xq,
-                &self.sh_xsc,
-                (batch * self.n_ff_sh) as u32,
-            )
-            .map_err(be)?;
+    fn shared_ffn_batch_dev(
+        &self,
+        f: &HipFfn,
+        batch: usize,
+        gs: &HipBuffer,
+        us: &HipBuffer,
+        gin: &HipBuffer,
+        swiglu_done: bool,
+    ) -> Result<(), EngineError> {
+        if !swiglu_done {
+            self.ops
+                .swiglu_q8(
+                    &self.stream,
+                    gs,
+                    us,
+                    &self.sh_x,
+                    &self.sh_xq,
+                    &self.sh_xsc,
+                    (batch * self.n_ff_sh) as u32,
+                )
+                .map_err(be)?;
+        }
         self.gpu_mm_launch_from_x_q8(&f.down_sh, batch, &self.sh_x, &self.sh_xq, &self.sh_xsc, &self.by)?;
         self.kernels
             .dot_sig(&self.stream, &self.cur_batch, gin, &self.sg_batch, self.n_embd as u32, batch as u32)
@@ -7366,6 +7458,7 @@ impl Qwen4HipExec {
         gs_buf: &HipBuffer,
         us_buf: &HipBuffer,
         gin: &HipBuffer,
+        swiglu_done: bool,
     ) -> Result<(), EngineError> {
         let cache = f.cache.as_ref().expect("cache_overlap_ok checked");
         let gate_m = &f.gate_exps;
@@ -7409,7 +7502,7 @@ impl Qwen4HipExec {
             .fill_tensors(&self.cache_stream, moe, &miss_all, total_ids, &srcs, &slices, 2, 3)
             .map_err(be)?;
         self.cache_down.record(&self.cache_stream).map_err(be)?;
-        self.shared_ffn_batch_dev(f, batch, gs_buf, us_buf, gin)?;
+        self.shared_ffn_batch_dev(f, batch, gs_buf, us_buf, gin, swiglu_done)?;
         self.stream.wait_event(&self.cache_gateup).map_err(be)?;
         for (ty, w, y, slice) in [(ty_g, &cache.bufs[0], &sc.gate, g_slice), (ty_u, &cache.bufs[1], &sc.up, u_slice)] {
             if !moe
