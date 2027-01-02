@@ -1455,3 +1455,29 @@ PR #165 merged upstream as `c660f83`; local `qwen4-hip` was fast-forwarded to `o
   IQ4 6200 prefill wall 4.90-4.94 s / IQ3 4.80 s. Remaining gap to VK sparse 461 ms: ~35 ms.
 - **Validation**: fmt / clippy-1.97 / no-default clean; `ocak-hip` 67/9; `ocak-engine` 292/57;
   IQ3 + IQ4 parity `PARITY OK`; `qwen4_hip_mtp_check` `maxdiff 0.0000`, 45/60, `HIP MTP CHECK OK`.
+
+### Fused FFN preamble + top-k + shared SwiGLU/Q8
+
+- New `qwen4_ffn_prep_topk_swiglu_q8_f32` (`moe_ops.rs`) replaces `qwen4_ffn_prep_f32` followed by
+  `moe_topk_swiglu_q8` for single-token decode/draft (`batch=1`) and short verify batches
+  (`batch=2..5`) in `ffn_dev_for`/`ffn_batch_dev`. Gated by `decode_fuse_enabled()`
+  (`OCAK_QWEN4_DECODE_FUSE=0` restores the exact unfused launches).
+- Router row blocks (4 rows/block, 128 threads) compute the F32 logits; the last router block per
+  token (atomic counter `ffn_fuse_cnt`, reset in-kernel) runs the exact top-k selection over eight
+  logical warps using four physical warps. Shared-expert blocks (`m_shared/32`) compute gate+up
+  Q8_0 dot products in pairs with the same `dqi32_moe_q8_0`/`sdot4` order, combine SwiGLU in LDS,
+  and quantize through `warp_quant_q8_block`, so no `gate`/`up` intermediate F32 buffers are written
+  to global memory. Router logits remain in the small scratch buffer for the last-block top-k.
+- **Bitwise test**: `hip_qwen4_ffn_prep_topk_swiglu_q8_matches_unfused` checks ids, weights bits,
+  `sh_x` bits, `sh_xq` and `sh_xsc` across batches 1..5 (batch 1 against `qwen4_ffn_prep` +
+  `moe_topk_swiglu_q8`; batches 2..5 against `qmv` F32/Q8_0 + `moe_topk_softmax` + `swiglu_q8`),
+  and checks counters reset to 0. All match bitwise. Batch-1 GPU-event microbench: fused 15.1 us vs
+  unfused 19.1 us (-21%).
+- **Measured (graphed 512/128 IQ4, event profile, two interleaved runs default vs
+  `OCAK_QWEN4_DECODE_FUSE=0`)**: `hipGraph:verify_batch2` **568.2 / 570.2 ms** vs 581.8 / 582.1
+  (-13 ms, -2.2%); `hipGraph:verify_batch3` **492.6 / 492.2 ms** vs 502.2 / 501.5 (-9.5 ms, -1.9%);
+  `hipGraph:draft` 118.0 / 118.1 vs 118.0 / 118.0 (unchanged); `hipGraph:layers` 14.2 / 14.3 vs
+  14.6 / 15.3 ms (noise).
+- **Validation**: fmt / clippy-1.97 / no-default clean; `ocak-hip` 68 passed / 9 ignored;
+  `ocak-engine` 292 passed / 57 ignored; IQ3 + IQ4 parity `PARITY OK`; MTP check `maxdiff 0.0000`,
+  45/60, `HIP MTP CHECK OK` (default and `OCAK_QWEN4_DECODE_FUSE=0`).
