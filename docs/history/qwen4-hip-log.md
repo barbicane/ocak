@@ -1481,3 +1481,30 @@ PR #165 merged upstream as `c660f83`; local `qwen4-hip` was fast-forwarded to `o
 - **Validation**: fmt / clippy-1.97 / no-default clean; `ocak-hip` 68 passed / 9 ignored;
   `ocak-engine` 292 passed / 57 ignored; IQ3 + IQ4 parity `PARITY OK`; MTP check `maxdiff 0.0000`,
   45/60, `HIP MTP CHECK OK` (default and `OCAK_QWEN4_DECODE_FUSE=0`).
+
+### Dense Q5_K FP16 dot-product prefill (`qmm_q5_k_f16dot`)
+
+- New `qmm_q5_k_f16dot` (`kernels.rs`) for dense Q5_K prefill matmuls: BM=256 rows, BN=128 tokens,
+  BK=32, 512 threads (TM=8 x TN=8). F32 activations are converted once per 256-row tile into half2
+  LDS; Q5_K blocks are unpacked once per tile into half2 LDS via `v_pk_fma_f16`
+  (`d_h*q_h - m_h`, scale/min loaded once per 16 weights); scores accumulate with
+  `v_dot2_f32_f16` into FP32 accumulators. Next-block raw global loads are prefetched into registers
+  while the current block computes. LDS 24 KiB/block; 122 VGPR, 0 spills on gfx1030.
+- **Dispatch / fallback**: `OCAK_HIP_QMM_Q5K_F16` default on; `=0` restores the exact sdot4
+  `qmm_q5_k`. Enabled when `batch >= 256 && m >= 4096 && k % 32 == 0`; smaller batches (including
+  verify `2..5` and `64..255` prefill) and `m < 4096` stay on the bitwise path, where the FP16
+  kernel measured slower. `gfx1012`/`gfx1031` raw and `gfx1100` portable are compile-checked.
+- **Accuracy**: `hip_qmm_q5_k_f16_matches_reference` checks random Q5_K weights across k=2048
+  m=512/2048/8192/12288 batches 64..1024 and k=4096 m=2048; relative maxdiff `<5e-3` (absolute
+  `<=1e-2 + 5e-3*max_ref`). Non-bitwise; old path remains the exact fallback.
+- **Measured (gfx1030 GPU events, Qwen4 shapes)**:
+  - Main `attn_qkv_gate` shape k=2048, m=12288, batch=1024: 2.731 -> **2.555 ms** (1.069x);
+    m=8192, batch=1024 1.824 -> **1.690 ms** (1.079x); m=512, batch=1024 0.201 -> **0.174 ms**
+    (1.16x).
+  - 6200 prefill kernel profile: IQ4 `qmm_q5_k` total 516.3 -> **494.4 ms** (483.4 new + 11.0 old
+    last chunk, -4.2%); IQ3 402.1 -> **391.7 ms** (257.6 new + 134.1 old, -2.6%). Single-run
+    prefill wall is noisy: IQ4 1251 vs 1191 tok/s favorable run, IQ3 1297-1300 vs 1318-1303 tok/s
+    within noise; use the kernel profile for the comparison.
+- **Validation**: fmt / clippy-1.97 / no-default clean; `ocak-hip` 69 passed / 9 ignored;
+  `ocak-engine` 292 passed / 57 ignored; IQ3 + IQ4 parity `PARITY OK`; MTP check `maxdiff 0.0000`,
+  45/60, `HIP MTP CHECK OK`.

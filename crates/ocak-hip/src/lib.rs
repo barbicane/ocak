@@ -695,6 +695,58 @@ mod tests {
     }
 
     #[test]
+    fn hip_qmm_q5_k_f16_matches_reference() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(0x5f16);
+        let shapes: &[(usize, usize, &[usize])] = &[
+            (2048, 512, &[64, 128, 256, 512, 1024]),
+            (2048, 2048, &[64, 256]),
+            (2048, 8192, &[64, 256]),
+            (4096, 2048, &[64, 128]),
+            (2048, 12288, &[64, 1024]),
+        ];
+        for &(k, m, batches) in shapes {
+            let w = rand_weights(GgmlType::Q5K, k, m, &mut rng);
+            let max_batch = *batches.iter().max().unwrap();
+            let x: Vec<f32> = (0..max_batch * k).map(|_| rng.f()).collect();
+            let bw = ctx.buffer_from_slice(&w).unwrap();
+            let bx = ctx.buffer_from_slice(&x).unwrap();
+            let bxq = ctx.alloc_buffer(max_batch * k).unwrap();
+            let bxsc = ctx.alloc_buffer((max_batch * k / 32) * 16).unwrap();
+            kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (max_batch * k / 32) as u32).unwrap();
+            let by_ref = ctx.alloc_buffer(max_batch * m * 4).unwrap();
+            let by_new = ctx.alloc_buffer(max_batch * m * 4).unwrap();
+            for &batch in batches {
+                let x_b = bx.sub_buffer(0, batch * k * 4).unwrap();
+                let xq_b = bxq.sub_buffer(0, batch * k).unwrap();
+                let xsc_b = bxsc.sub_buffer(0, (batch * k / 32) * 16).unwrap();
+                let y_ref = by_ref.sub_buffer(0, batch * m * 4).unwrap();
+                let y_new = by_new.sub_buffer(0, batch * m * 4).unwrap();
+                kernels
+                    .qmm_q5_k_ref(&stream, &bw, &xq_b, &xsc_b, &y_ref, k as u32, m as u32, batch as u32)
+                    .unwrap();
+                kernels
+                    .qmm_q5_k_f16dot(&stream, &bw, &x_b, &y_new, k as u32, m as u32, batch as u32)
+                    .unwrap();
+                stream.synchronize().unwrap();
+                let (mut a, mut b) = (vec![0f32; batch * m], vec![0f32; batch * m]);
+                y_ref.download(bytemuck::cast_slice_mut(&mut a)).unwrap();
+                y_new.download(bytemuck::cast_slice_mut(&mut b)).unwrap();
+                let max_ref = a.iter().fold(0.0f32, |acc, v| acc.max(v.abs())).max(1e-6);
+                let maxdiff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+                let rel = maxdiff / max_ref;
+                assert!(b.iter().all(|v| v.is_finite()), "q5_k f16 non-finite k={k} m={m} batch={batch}");
+                assert!(
+                    rel < 5e-3 && maxdiff <= 1e-2 + 5e-3 * max_ref,
+                    "q5_k f16 k={k} m={m} batch={batch}: rel={rel} maxdiff={maxdiff} max_ref={max_ref}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn hip_blas_dense_matches_qmm() {
         let Some((_g, ctx)) = try_ctx() else { return };
         let kernels = HipKernels::compile(&ctx).unwrap();

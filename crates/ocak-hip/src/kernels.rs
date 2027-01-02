@@ -2850,6 +2850,182 @@ DEFINE_QMM_FLOAT_TILED(qmm_f32_tiled, float, ld8_f32_t)
 DEFINE_QMM_FLOAT_TILED(qmm_bf16_tiled, u16, ld8_bf16_t)
 DEFINE_QMM_FLOAT_TILED(qmm_f16_tiled, u16, ld8_f16_t)
 
+__device__ __forceinline__ u32 q5k_pk_fma_f16(u32 a, u32 b, u32 c) {
+    u32 r;
+    asm("v_pk_fma_f16 %0, %1, %2, %3" : "=v"(r) : "v"(a), "v"(b), "v"(c));
+    return r;
+}
+
+// Dense Q5_K prefill matmul with packed half2 activations/weights and v_dot2_f32_f16 into FP32.
+// BM=256 rows, BN=128 tokens, BK=32; 512 threads each accumulate TM=8 x TN=8. Activations are F32
+// input converted to half2 in LDS; Q5_K blocks are unpacked to half2 in LDS. Next-block global
+// loads are prefetched into registers while the current block computes. Non-bitwise vs qmm_q5_k.
+struct Q5KRaw {
+    u32 dd, s0, s1, s2;
+    u32 ql00, ql01, qh00, qh01;
+    u32 ql10, ql11, qh10, qh11;
+    f32x4 ax0, ax1;
+};
+
+__device__ __forceinline__ void q5k_load_raw(
+    Q5KRaw& r, const u32* __restrict__ w32, const float* __restrict__ x,
+    u32 rb, bool w_ok, u32 k0, u32 ld_seg, u32 tok, bool xok, u32 k, u32 x_seg
+) {
+    if (w_ok) {
+        u32 b = rb + (k0 >> 8u) * 176u;
+        u32 j = (k0 >> 5u) & 7u;
+        u32 bw = b >> 2u;
+        r.dd = w32[bw];
+        r.s0 = w32[bw + 1u];
+        r.s1 = w32[bw + 2u];
+        r.s2 = w32[bw + 3u];
+        u32 l0 = ld_seg;
+        u32 qo = (b + 48u + (j >> 1u) * 32u + l0) >> 2u;
+        u32 ho = (b + 16u + l0) >> 2u;
+        r.ql00 = w32[qo]; r.ql01 = w32[qo + 1u];
+        r.qh00 = w32[ho]; r.qh01 = w32[ho + 1u];
+        u32 l1 = ld_seg + 8u;
+        qo = (b + 48u + (j >> 1u) * 32u + l1) >> 2u;
+        ho = (b + 16u + l1) >> 2u;
+        r.ql10 = w32[qo]; r.ql11 = w32[qo + 1u];
+        r.qh10 = w32[ho]; r.qh11 = w32[ho + 1u];
+    } else {
+        r.dd = r.s0 = r.s1 = r.s2 = 0u;
+        r.ql00 = r.ql01 = r.qh00 = r.qh01 = 0u;
+        r.ql10 = r.ql11 = r.qh10 = r.qh11 = 0u;
+    }
+    r.ax0 = { 0.0f, 0.0f, 0.0f, 0.0f };
+    r.ax1 = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (xok) {
+        const float* xp = x + (u64)tok * k;
+        r.ax0 = *(const f32x4*)(xp + k0 + x_seg);
+        r.ax1 = *(const f32x4*)(xp + k0 + x_seg + 4u);
+    }
+}
+
+__device__ __forceinline__ void q5k_store_raw(
+    u32* ws, u32* xs, const Q5KRaw& r,
+    bool w_ok, u32 ld_row, u32 ld_seg, u32 k0, u32 ld_tok, u32 x_seg
+) {
+    u32 p0 = ld_seg >> 1u;
+    if (w_ok) {
+        u32 j = (k0 >> 5u) & 7u;
+        float d0 = f16_bits_to_f32((u16)(r.dd & 0xFFFFu));
+        float dm = f16_bits_to_f32((u16)(r.dd >> 16u));
+        u32 sc, m;
+        if (j < 4u) {
+            u32 sh8 = j * 8u;
+            sc = (r.s0 >> sh8) & 63u;
+            m  = (r.s1 >> sh8) & 63u;
+        } else {
+            u32 sh8 = (j - 4u) * 8u;
+            u32 b2 = (r.s2 >> sh8) & 0xFFu;
+            sc = (b2 & 0xFu) | (((r.s0 >> (sh8 + 6u)) & 3u) << 4);
+            m  = (b2 >> 4)   | (((r.s1 >> (sh8 + 6u)) & 3u) << 4);
+        }
+        u32 dh = pack_f16x2(d0 * (float)sc, d0 * (float)sc);
+        u32 nh = pack_f16x2(-(dm * (float)m), -(dm * (float)m));
+        u32 sh = (j & 1u) * 4u;
+        u32 q0 = ((r.ql00 >> sh) & 0x0F0F0F0Fu) | (((r.qh00 >> j) & 0x01010101u) << 4u);
+        u32 q1 = ((r.ql01 >> sh) & 0x0F0F0F0Fu) | (((r.qh01 >> j) & 0x01010101u) << 4u);
+        ws[(p0 + 0u) * 256u + ld_row] = q5k_pk_fma_f16(dh, pack_f16x2((float)(q0 & 0xFFu), (float)((q0 >> 8u) & 0xFFu)), nh);
+        ws[(p0 + 1u) * 256u + ld_row] = q5k_pk_fma_f16(dh, pack_f16x2((float)((q0 >> 16u) & 0xFFu), (float)(q0 >> 24u)), nh);
+        ws[(p0 + 2u) * 256u + ld_row] = q5k_pk_fma_f16(dh, pack_f16x2((float)(q1 & 0xFFu), (float)((q1 >> 8u) & 0xFFu)), nh);
+        ws[(p0 + 3u) * 256u + ld_row] = q5k_pk_fma_f16(dh, pack_f16x2((float)((q1 >> 16u) & 0xFFu), (float)(q1 >> 24u)), nh);
+        q0 = ((r.ql10 >> sh) & 0x0F0F0F0Fu) | (((r.qh10 >> j) & 0x01010101u) << 4u);
+        q1 = ((r.ql11 >> sh) & 0x0F0F0F0Fu) | (((r.qh11 >> j) & 0x01010101u) << 4u);
+        ws[(p0 + 4u) * 256u + ld_row] = q5k_pk_fma_f16(dh, pack_f16x2((float)(q0 & 0xFFu), (float)((q0 >> 8u) & 0xFFu)), nh);
+        ws[(p0 + 5u) * 256u + ld_row] = q5k_pk_fma_f16(dh, pack_f16x2((float)((q0 >> 16u) & 0xFFu), (float)(q0 >> 24u)), nh);
+        ws[(p0 + 6u) * 256u + ld_row] = q5k_pk_fma_f16(dh, pack_f16x2((float)(q1 & 0xFFu), (float)((q1 >> 8u) & 0xFFu)), nh);
+        ws[(p0 + 7u) * 256u + ld_row] = q5k_pk_fma_f16(dh, pack_f16x2((float)((q1 >> 16u) & 0xFFu), (float)(q1 >> 24u)), nh);
+    } else {
+        #pragma unroll
+        for (u32 p = 0u; p < 8u; p++) ws[(p0 + p) * 256u + ld_row] = 0u;
+    }
+    u32 xp0 = x_seg >> 1u;
+    xs[(xp0 + 0u) * 128u + ld_tok] = pack_f16x2(r.ax0.x, r.ax0.y);
+    xs[(xp0 + 1u) * 128u + ld_tok] = pack_f16x2(r.ax0.z, r.ax0.w);
+    xs[(xp0 + 2u) * 128u + ld_tok] = pack_f16x2(r.ax1.x, r.ax1.y);
+    xs[(xp0 + 3u) * 128u + ld_tok] = pack_f16x2(r.ax1.z, r.ax1.w);
+}
+
+extern "C" __global__ __launch_bounds__(512)
+void qmm_q5_k_f16dot(
+    const u32* __restrict__ w32,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    u32 k, u32 m, u32 batch, u32 row_bytes
+) {
+    __shared__ __align__(16) u32 ws[16u * 256u];
+    __shared__ __align__(16) u32 xs[16u * 128u];
+    u32 lid = threadIdx.x;
+    u32 tx = lid & 31u;
+    u32 ty = lid >> 5u;
+    u32 row0 = blockIdx.x * 256u;
+    u32 tok0 = blockIdx.y * 128u;
+    float acc[8][8];
+    #pragma unroll
+    for (u32 j = 0u; j < 8u; j++)
+        #pragma unroll
+        for (u32 i = 0u; i < 8u; i++) acc[j][i] = 0.0f;
+    u32 ld_row = lid >> 1u;
+    u32 ld_seg = (lid & 1u) * 16u;
+    u32 wrow = row0 + ld_row;
+    bool w_ok = wrow < m;
+    u32 rb = w_ok ? wrow * row_bytes : 0u;
+    u32 ld_tok = lid >> 2u;
+    u32 x_seg = (lid & 3u) * 8u;
+    u32 tok = tok0 + ld_tok;
+    bool xok = tok < batch;
+    u32 kblocks = k >> 5u;
+    Q5KRaw raw;
+    q5k_load_raw(raw, w32, x, rb, w_ok, 0u, ld_seg, tok, xok, k, x_seg);
+    q5k_store_raw(ws, xs, raw, w_ok, ld_row, ld_seg, 0u, ld_tok, x_seg);
+    for (u32 kb = 0u; kb < kblocks; kb++) {
+        lds_barrier();
+        bool has_next = kb + 1u < kblocks;
+        if (has_next) {
+            q5k_load_raw(raw, w32, x, rb, w_ok, (kb + 1u) * 32u, ld_seg, tok, xok, k, x_seg);
+        }
+        #pragma unroll
+        for (u32 p = 0u; p < 16u; p++) {
+            u32x4 wa = *(const u32x4*)&ws[p * 256u + tx * 4u];
+            u32x4 wb = *(const u32x4*)&ws[p * 256u + 128u + tx * 4u];
+            u32x4 xa = *(const u32x4*)&xs[p * 128u + ty * 8u];
+            u32x4 xb = *(const u32x4*)&xs[p * 128u + ty * 8u + 4u];
+            u32 wv[8] = { wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w };
+            u32 xv[8] = { xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w };
+            #pragma unroll
+            for (u32 j = 0u; j < 8u; j++) {
+                #pragma unroll
+                for (u32 i = 0u; i < 8u; i++) {
+                    asm("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(acc[j][i]) : "v"(wv[i]), "v"(xv[j]));
+                }
+            }
+        }
+        if (has_next) {
+            lds_barrier();
+            q5k_store_raw(ws, xs, raw, w_ok, ld_row, ld_seg, (kb + 1u) * 32u, ld_tok, x_seg);
+        }
+    }
+    #pragma unroll
+    for (u32 j = 0u; j < 8u; j++) {
+        u32 c = tok0 + ty * 8u + j;
+        if (c < batch) {
+            #pragma unroll
+            for (u32 i = 0u; i < 4u; i++) {
+                u32 r = row0 + tx * 4u + i;
+                if (r < m) y[(u64)c * m + r] = acc[j][i];
+            }
+            #pragma unroll
+            for (u32 i = 0u; i < 4u; i++) {
+                u32 r = row0 + 128u + tx * 4u + i;
+                if (r < m) y[(u64)c * m + r] = acc[j][4u + i];
+            }
+        }
+    }
+}
+
 // Q2_0: 18 bytes / 64 (f16 d + 16 bytes of 2-bit codes, low bits first, weight = code - 1). Last in the module: the
 // code layout of the other kernels stays as it was.
 // Four 2-bit codes in the low byte of `b` to four signed bytes, code - 1.
@@ -2925,6 +3101,13 @@ fn bf16_wg_enabled() -> bool {
 fn qmm_float_tiled_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("OCAK_HIP_QMM_FLOAT_TILED").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
+}
+
+/// True when dense Q5_K prefill chunks (`batch >= 64`) use the FP16 dot-product tiled kernel;
+/// `OCAK_HIP_QMM_Q5K_F16=0` restores the bitwise `qmm_q5_k` sdot4 path.
+fn qmm_q5_k_f16_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("OCAK_HIP_QMM_Q5K_F16").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
 }
 
 /// Largest batch (above the 8-row matvec limit) that `qmm_with_split` runs as groups of matvecs.
@@ -3052,6 +3235,7 @@ pub struct HipKernels {
     qmm_q8_0: HipFunction,
     qmm_q4_k: HipFunction,
     qmm_q5_k: HipFunction,
+    qmm_q5_k_f16dot: HipFunction,
     qmm_q6_k: HipFunction,
     qmm_q2_k: HipFunction,
     qmm_q3_k: HipFunction,
@@ -3191,6 +3375,7 @@ impl HipKernels {
             qmm_q8_0: module.function("qmm_q8_0")?,
             qmm_q4_k: module.function("qmm_q4_k")?,
             qmm_q5_k: module.function("qmm_q5_k")?,
+            qmm_q5_k_f16dot: module.function("qmm_q5_k_f16dot")?,
             qmm_q6_k: module.function("qmm_q6_k")?,
             qmm_q2_k: module.function("qmm_q2_k")?,
             qmm_q3_k: module.function("qmm_q3_k")?,
@@ -3763,6 +3948,9 @@ impl HipKernels {
             return Ok(());
         }
         let tiled = qmm_float_tiled_enabled() && k.is_multiple_of(32);
+        if ty == HipWType::Q5K && batch >= 256 && m >= 4096 && k.is_multiple_of(32) && qmm_q5_k_f16_enabled() {
+            return self.launch_qmm_q5_k_f16dot(stream, w, x_f32, y, k, m, batch, ty.row_bytes(k));
+        }
         let func = match ty {
             HipWType::F32 if tiled => return self.launch_qmm_float_tiled(&self.qmm_f32_tiled, stream, w, x_f32, y, k, m, batch),
             HipWType::F32 => return self.launch_qmm_float(&self.qmm_f32, stream, w, x_f32, y, k, m, batch),
@@ -3883,6 +4071,36 @@ impl HipKernels {
         batch: u32,
     ) -> Result<(), HipError> {
         self.launch_qmm_nosplit(&self.qmm_q4_k_g256, stream, w, xq, xsc, y, k, m, HipWType::Q4K.row_bytes(k), batch)
+    }
+
+    /// Legacy Q5_K `qmm_q5_k` reference (Q8_1 activations, sdot4; no split-K).
+    pub fn qmm_q5_k_ref(
+        &self,
+        stream: &HipStream,
+        w: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        self.launch_qmm_split(&self.qmm_q5_k, stream, w, xq, xsc, y, k, m, HipWType::Q5K.row_bytes(k), batch, 1)
+    }
+
+    /// FP16 dot-product Q5_K prefill kernel (`qmm_q5_k_f16dot`): F32 activations to half2 LDS,
+    /// Q5_K weights unpacked to half2 LDS, `v_dot2_f32_f16` into FP32 accumulators.
+    pub fn qmm_q5_k_f16dot(
+        &self,
+        stream: &HipStream,
+        w: &HipBuffer,
+        x: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> Result<(), HipError> {
+        self.launch_qmm_q5_k_f16dot(stream, w, x, y, k, m, batch, HipWType::Q5K.row_bytes(k))
     }
 
     fn launch_qmv_float_exact(
@@ -4084,6 +4302,39 @@ impl HipKernels {
             &mut b as *mut _ as *mut c_void,
         ];
         unsafe { func.launch(stream, (m.div_ceil(64), batch.div_ceil(128), 1), (256, 1, 1), 0, &mut params) }
+    }
+
+    fn launch_qmm_q5_k_f16dot(
+        &self,
+        stream: &HipStream,
+        w: &HipBuffer,
+        x: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        batch: u32,
+        row_bytes: u32,
+    ) -> Result<(), HipError> {
+        let mut wp = w.as_device_ptr();
+        let mut xp = x.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut k = k;
+        let mut m = m;
+        let mut b = batch;
+        let mut rb = row_bytes;
+        let mut params: [*mut c_void; 7] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut k as *mut _ as *mut c_void,
+            &mut m as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+            &mut rb as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.qmm_q5_k_f16dot
+                .launch(stream, (m.div_ceil(256), batch.div_ceil(128), 1), (512, 1, 1), 0, &mut params)
+        }
     }
 
     fn launch_qmm_float(
