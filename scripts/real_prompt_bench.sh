@@ -60,7 +60,7 @@ cat > "$work/turkish.txt" <<'EOF'
 EOF
 
 {
-    head -c 18500 "$repo_dir/docs/QWEN4-HIP.md"
+    head -c 18500 "$repo_dir/docs/PERFORMANCE.md"
     printf '\n\nSummarize the three most important performance findings in this document in three short bullet points.\n'
 } > "$work/doc.txt"
 
