@@ -1434,5 +1434,24 @@ PR #165 merged upstream as `c660f83`; local `qwen4-hip` was fast-forwarded to `o
 - **Next targets**: push the rebased follow-ups (`4bf5e5b` opt-in 4-draft verify, `e377130` expert
   cache slack fill) as a new PR; default 2-draft decode totals 1626.3 / 1639.7 ms at 512/128 and
   5665.3 / 5855.3 ms at 6200/128 (env4 + EMA 0.5: 1340.9 / 1395.6 and 5257.2 / 5518.1 ms); sparse
-  remainder 542 vs VK 461 ms (blocked on GQA8 177 VGPR; split-attend tiled variant tried and
-  reverted); DeltaNet ~1.05x VK (leave); Q4_K gap ~27 ms (low upside).
+  GQA8 now 496 IQ4 / 488 IQ3 ms vs VK 461 ms (127 VGPR, packed half2 Q/K + `v_dot2_f32_f16`),
+  ~35 ms remainder; DeltaNet ~1.05x VK (leave); Q4_K gap ~27 ms (low upside).
+
+### Sparse GQA8: packed half2 Q/K with `v_dot2_f32_f16` (127 VGPR)
+
+- `qwen4_attn_sparse_split_gqa8_f32` (`moe_ops.rs`) now pre-scales Q and packs it as half2
+  (32 VGPRs instead of 64), packs the dequantized K row as half2, and accumulates the score with
+  `v_dot2_f32_f16` into fp32; V and the online-softmax accumulators stay f32. The wave-uniform
+  `m`/`l` scalars are kept in SGPRs with `__hip_readfirstlane`.
+- **Resources (gfx1030/gfx1031, `-O3`)**: **127 VGPR**, 0 scratch spills (was 177 VGPR, 1 wave/SIMD);
+  now 2 waves/SIMD (8 waves/CU). `gfx1010`/`gfx1013` lack `v_dot2_f32_f16` and use the same packed
+  operands through unpacked FMA (still 127 VGPR, 0 spills; compile-checked). `gfx1100` 120 VGPR,
+  `gfx1200` 130 VGPR, 0 spills.
+- **Non-bitwise tolerance**: GQA8 no longer bitwise-matches GQA4. `hip_qwen4_attn_sparse_gqa4_matches_split`
+  checks `<2e-4` vs GQA4 and split; measured maxdiff 3.2e-5 (f32 KV) / 4.1e-5 (Q8 KV). GQA4 and the
+  split kernel remain bitwise-compatible; `OCAK_QWEN4_SPARSE_ATTN_GQA8=0` restores exact GQA4.
+- **Measured (660-call 6264-token prefill kernel profile, event timing, 6200/128 bench)**:
+  IQ4 sparse **495.7-496.5 ms** (was 542.1 ms, -8.4%); IQ3 **487.8 ms** (was 535.6 ms, -8.9%).
+  IQ4 6200 prefill wall 4.90-4.94 s / IQ3 4.80 s. Remaining gap to VK sparse 461 ms: ~35 ms.
+- **Validation**: fmt / clippy-1.97 / no-default clean; `ocak-hip` 67/9; `ocak-engine` 292/57;
+  IQ3 + IQ4 parity `PARITY OK`; `qwen4_hip_mtp_check` `maxdiff 0.0000`, 45/60, `HIP MTP CHECK OK`.

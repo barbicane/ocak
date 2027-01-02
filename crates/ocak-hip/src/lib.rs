@@ -4852,9 +4852,9 @@ mod tests {
             stream.synchronize().unwrap();
             let mut n8 = vec![0f32; ntok * nh * hd];
             b8.download(bytemuck::cast_slice_mut(&mut n8)).unwrap();
-            for (i, (a, b)) in n.iter().zip(&n8).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "gqa8 vs gqa4 q8={q8} bit mismatch at {i}: {a} vs {b}");
-            }
+            // GQA8 packs Q/K into half2 with v_dot2_f32_f16 (non-bitwise; GQA4 fallback stays exact).
+            let maxdiff_g8 = n.iter().zip(&n8).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(maxdiff_g8 < 2e-4, "gqa8 vs gqa4 q8={q8} maxdiff {maxdiff_g8}");
             let maxdiff8 = o.iter().zip(&n8).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(maxdiff8 < 2e-4, "gqa8 q8={q8} maxdiff {maxdiff8}");
         }

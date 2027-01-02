@@ -5757,6 +5757,8 @@ void qwen4_attn_sparse_split_gqa4_f32(
 
 // 8-heads-per-warp variant of the register-GQA sparse split kernel: one 32-thread warp owns
 // all 8 query heads of a KV group, so each K/V row is decoded once instead of once per warp.
+// Q and K are packed as half2 for LDS-free v_dot2_f32_f16 (<=128 VGPR, 2 waves/SIMD on gfx1030);
+// `OCAK_QWEN4_SPARSE_ATTN_GQA8=0` restores the exact f32 GQA4 kernel.
 // Writes the same unnormalized per-(head, split) partial layout for the merge kernel.
 extern "C" __global__ __launch_bounds__(32)
 void qwen4_attn_sparse_split_gqa8_f32(
@@ -5797,8 +5799,8 @@ void qwen4_attn_sparse_split_gqa8_f32(
     u32 head_lo = kvh * group + gbase;
     u32 head_hi = kvh * group + grp_hi;
     if (head_lo >= head_hi) return;
-    // Lane l owns dims 4*l..4*l+3 and (128 + 4*l)..+3.
-    float qv[8][2][4];
+    // Lane l owns dims 4*l..4*l+3 and (128 + 4*l)..+3. Q is pre-scaled and packed in half2.
+    u32 qh[8][2][2];
     #pragma unroll
     for (u32 g = 0u; g < 8u; g++) {
         u32 h = head_lo + g;
@@ -5808,9 +5810,11 @@ void qwen4_attn_sparse_split_gqa8_f32(
         for (u32 j = 0u; j < 2u; j++) {
             u32 w = lane + j * 32u;
             #pragma unroll
-            for (u32 k = 0u; k < 4u; k++) {
-                u32 d = 4u * w + k;
-                qv[g][j][k] = (live && d < hd) ? qp[d] * scale : 0.0f;
+            for (u32 kp = 0u; kp < 2u; kp++) {
+                u32 d0q = 4u * w + kp * 2u;
+                float a = (live && d0q < hd) ? qp[d0q] * scale : 0.0f;
+                float b = (live && d0q + 1u < hd) ? qp[d0q + 1u] * scale : 0.0f;
+                qh[g][j][kp] = pack_f16x2(a, b);
             }
         }
     }
@@ -5835,7 +5839,8 @@ void qwen4_attn_sparse_split_gqa8_f32(
         u64 qbase = (u64)p * row_words * 9u;
         const float* kp = kvk + ((u64)p * n_kv + kvh) * hd;
         const float* vp = kvv + ((u64)p * n_kv + kvh) * hd;
-        float kval[2][4];
+        // K is packed in half2 for the dot2 path; V stays f32 for the accumulator updates.
+        u32 kh[2][2];
         float vval[2][4];
         #pragma unroll
         for (u32 j = 0u; j < 2u; j++) {
@@ -5851,24 +5856,35 @@ void qwen4_attn_sparse_split_gqa8_f32(
                     float dv = __uint_as_float(((const u32*)kvv)[b + 8u]);
                     #pragma unroll
                     for (u32 k = 0u; k < 4u; k++) {
-                        float fk = (float)(i32)(i8)((wk >> (8u * k)) & 0xFFu) * dk;
                         float fv = (float)(i32)(i8)((wv >> (8u * k)) & 0xFFu) * dv;
-                        kval[j][k] = (d0w + k < hd) ? fk : 0.0f;
                         vval[j][k] = (d0w + k < hd) ? fv : 0.0f;
+                    }
+                    #pragma unroll
+                    for (u32 kp = 0u; kp < 2u; kp++) {
+                        float f0 = (float)(i32)(i8)((wk >> (8u * (2u * kp))) & 0xFFu) * dk;
+                        float f1 = (float)(i32)(i8)((wk >> (8u * (2u * kp + 1u))) & 0xFFu) * dk;
+                        f0 = (d0w + 2u * kp < hd) ? f0 : 0.0f;
+                        f1 = (d0w + 2u * kp + 1u < hd) ? f1 : 0.0f;
+                        kh[j][kp] = pack_f16x2(f0, f1);
                     }
                 } else {
                     #pragma unroll
-                    for (u32 k = 0u; k < 4u; k++) {
-                        kval[j][k] = 0.0f;
-                        vval[j][k] = 0.0f;
-                    }
+                    for (u32 kp = 0u; kp < 2u; kp++) kh[j][kp] = 0u;
+                    #pragma unroll
+                    for (u32 k = 0u; k < 4u; k++) vval[j][k] = 0.0f;
                 }
             } else {
                 #pragma unroll
                 for (u32 k = 0u; k < 4u; k++) {
                     u32 d = d0w + k;
-                    kval[j][k] = (d < hd) ? kp[d] : 0.0f;
                     vval[j][k] = (d < hd) ? vp[d] : 0.0f;
+                }
+                #pragma unroll
+                for (u32 kk = 0u; kk < 2u; kk++) {
+                    u32 d = d0w + 2u * kk;
+                    float f0 = (d < hd) ? kp[d] : 0.0f;
+                    float f1 = (d + 1u < hd) ? kp[d + 1u] : 0.0f;
+                    kh[j][kk] = pack_f16x2(f0, f1);
                 }
             }
         }
@@ -5879,13 +5895,25 @@ void qwen4_attn_sparse_split_gqa8_f32(
                 #pragma unroll
                 for (u32 j = 0u; j < 2u; j++) {
                     #pragma unroll
-                    for (u32 k = 0u; k < 4u; k++) part = __fmaf_rn(qv[g][j][k], kval[j][k], part);
+                    for (u32 kp_q = 0u; kp_q < 2u; kp_q++) {
+#if defined(__gfx1010__) || defined(__gfx1013__)
+                        // RDNA1 parts without v_dot2_f32_f16: same half2 operands, unpacked FMA.
+                        u32 qpk = qh[g][j][kp_q];
+                        u32 kpk = kh[j][kp_q];
+                        asm volatile("" : "+v"(qpk), "+v"(kpk));
+                        part = __fmaf_rn(f16_to_f32((u16)(qpk & 0xFFFFu)), f16_to_f32((u16)(kpk & 0xFFFFu)), part);
+                        part = __fmaf_rn(f16_to_f32((u16)(qpk >> 16u)), f16_to_f32((u16)(kpk >> 16u)), part);
+#else
+                        asm("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(part) : "v"(qh[g][j][kp_q]), "v"(kh[j][kp_q]));
+#endif
+                    }
                 }
                 float s = wave32_sum_f32(part);
-                float m_new = fmaxf(m[g], s);
+                // Wave-reduced softmax scalars are uniform: keep m/l in SGPRs to cap VGPRs at <=128.
+                float m_new = __hip_readfirstlane(fmaxf(m[g], s));
                 float alpha = __expf(m[g] - m_new);
                 float pe = __expf(s - m_new);
-                l[g] = l[g] * alpha + pe;
+                l[g] = __hip_readfirstlane(l[g] * alpha + pe);
                 #pragma unroll
                 for (u32 j = 0u; j < 2u; j++) {
                     #pragma unroll
