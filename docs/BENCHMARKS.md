@@ -211,4 +211,8 @@ ci/gpu_check.sh --bench                                      # compare with ci/b
 The first model of a run starts on a cold GPU clock and can read lower; benchmark one model at a
 time (`--filter`) or repeat. Close other GPU users. For long contexts use
 `ocak run --raw --max-ctx 8192 --prompt-file long.txt`, as `ocak bench` uses a synthetic
-prompt.
+prompt. The counting prompt accepts every MTP draft, so decode numbers are optimistic; for real
+prompts with MTP acceptance and prefill/decode speeds, run
+`scripts/real_prompt_bench.sh path/to/model.gguf [backend] [max_tokens] [reps]` (code, JSON,
+story, Turkish, and 6K-token document prompts through `ocak run --prompt-file`; env vars pass
+through for A/B runs).

@@ -21,7 +21,8 @@ RX 6700 XT, `ocak bench --backend hip`, drafts on, in tokens per second:
 Measured on 2027-01-02, three runs each with a desktop and a browser open; the very first run with UD-IQ4_XS read the prompt at 550.
 
 The speed depends on the VRAM that is free when the model loads and on whether the file is in the page cache. The work log measured about 1300 tok/s on a
-6200-token prompt with both files, as fast as Vulkan.
+6200-token prompt with both files, as fast as Vulkan. The counting bench prompt accepts every draft, so decode numbers are optimistic; use
+`scripts/real_prompt_bench.sh` (code, JSON, story, Turkish, 6K document) for real-prompt MTP acceptance and speeds.
 
 ## Settings
 
@@ -50,9 +51,13 @@ May change the wording of replies:
 | `OCAK_QWEN4_GDN_CHUNK=1` | Another kernel for the DeltaNet layers of prompts, slower in the last measurements. |
 | `OCAK_QWEN4_DENSE=1` | Dense attention on long contexts too, for diagnosis. |
 
+The default sparse GQA8 attention (packed half2 + `v_dot2_f32_f16`) and dense Q5_K `qmm_q5_k_f16dot` prefill (large chunks)
+are non-bitwise; `OCAK_QWEN4_SPARSE_ATTN_GQA8=0` and `OCAK_HIP_QMM_Q5K_F16=0` restore the exact GQA4 and sdot4 paths.
+
 To find a fault, each of these goes back to the plain way of doing one thing: `OCAK_QWEN4_RES_DEV=0`, `OCAK_QWEN4_BATCH_DEV=0`,
 `OCAK_QWEN4_HIP_GRAPH=0`, `OCAK_QWEN4_DECODE_FUSE=0`, `OCAK_QWEN4_CACHE_OVERLAP=0`, `OCAK_QWEN4_VERIFY_BATCH=0`, `OCAK_QWEN4_MTP_DEV=0`,
-`OCAK_QWEN4_QMV_SW=0`, `OCAK_QWEN4_GPU_HEAD=0`, `OCAK_HIP_QMMG_X2=0`, `OCAK_HIP_QMMG_GATE=0`, `OCAK_HIP_QMM_FLOAT_TILED=0`.
+`OCAK_QWEN4_QMV_SW=0`, `OCAK_QWEN4_GPU_HEAD=0`, `OCAK_HIP_QMMG_X2=0`, `OCAK_HIP_QMMG_GATE=0`, `OCAK_HIP_QMM_FLOAT_TILED=0`,
+`OCAK_QWEN4_SPARSE_ATTN_GQA8=0`, `OCAK_HIP_QMM_Q5K_F16=0`.
 `OCAK_HIP_PROFILE=1` prints the time per kernel, with `OCAK_HIP_PROFILE_BATCH=1` also for checking drafts in batches.
 
 ## Before changing it
