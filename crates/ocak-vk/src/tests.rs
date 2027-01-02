@@ -5975,6 +5975,35 @@ fn vk_mamba2_scan_bench() {
     }
 }
 
+/// The jobs that hold the clock leave the main queue's results alone, and the context ends while they run.
+#[test]
+fn vk_hold_clock_beside_the_main_queue() {
+    let c = VkContext::new().expect("vulkan init");
+    let src: Vec<u8> = (0..1 << 18).map(|i| (i % 251) as u8).collect();
+    let a = c.create_device_buffer(src.len() as u64).unwrap();
+    let mut got = vec![0u8; src.len()];
+    for _ in 0..20 {
+        c.hold_clock(std::time::Duration::from_secs(60));
+        c.upload(&a, 0, &src).unwrap();
+        c.download(&a, 0, &mut got).unwrap();
+        assert!(got == src);
+        got.fill(0);
+    }
+    let t = std::time::Instant::now();
+    if c.spare_queue.is_some() {
+        let k = c.keep_clock.get().and_then(|k| k.as_ref()).expect("keep clock");
+        while k.jobs() < 20 {
+            assert!(t.elapsed().as_secs() < 30, "{} jobs", k.jobs());
+            std::thread::yield_now();
+        }
+    } else {
+        eprintln!("no queue to spare: only the no-op was tested");
+    }
+    drop(a);
+    drop(c);
+    assert!(t.elapsed().as_secs() < 30);
+}
+
 #[test]
 #[ignore]
 fn vk_copy_queue_bench() {
