@@ -97,6 +97,9 @@ pub struct VkContext {
     pub(crate) ts_period_ns: f64,
     /// Async copy queue (`copy_async`), when the device has a second compute queue family.
     pub(crate) copyq: Option<crate::copyq::CopyQueue>,
+    /// A second queue of the copy queue's family with that family, for `keep_clock`.
+    pub(crate) spare_queue: Option<(vk::Queue, u32)>,
+    pub(crate) keep_clock: std::sync::OnceLock<Option<crate::keep_clock::KeepClock>>,
     /// Queue families sharing every user buffer (main + copy queue), empty without a copy queue.
     pub(crate) share_families: Vec<u32>,
 }
@@ -888,8 +891,17 @@ impl VkContext {
                 None
             };
             let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
+            // On by default where it was measured: AMD's Windows driver.
+            let keep_clock = match std::env::var("OCAK_VK_KEEP_CLOCK") {
+                Ok(v) => v != "0",
+                Err(_) => vendor_id == 0x1002 && cfg!(windows),
+            };
+            let spare = copy_family
+                .is_some_and(|cf| keep_clock && instance.get_physical_device_queue_family_properties(phys)[cf as usize].queue_count > 1);
+            let copy_prio = [1.0f32, 0.0];
             if let Some(cf) = copy_family {
-                qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(cf).queue_priorities(&prio));
+                let prio = &copy_prio[..1 + usize::from(spare)];
+                qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(cf).queue_priorities(prio));
             }
             let mut feat12 = vk::PhysicalDeviceVulkan12Features::default()
                 .storage_buffer8_bit_access(true)
@@ -935,6 +947,7 @@ impl VkContext {
                 Some(cf) => Some(crate::copyq::CopyQueue::new(&device, cf)?),
                 None => None,
             };
+            let spare_queue = copy_family.filter(|_| spare).map(|cf| (device.get_device_queue(cf, 1), cf));
             let share_families = match &copyq {
                 Some(c) => vec![qf, c.family],
                 None => Vec::new(),
@@ -1164,6 +1177,8 @@ impl VkContext {
                 }),
                 ts_period_ns,
                 copyq,
+                spare_queue,
+                keep_clock: std::sync::OnceLock::new(),
                 share_families,
             }))
         }
@@ -1715,6 +1730,8 @@ impl VkContext {
 
 impl Drop for VkContext {
     fn drop(&mut self) {
+        // Its thread uses a queue of the device: it ends first.
+        drop(self.keep_clock.take());
         unsafe {
             let _ = self.device.device_wait_idle();
             {

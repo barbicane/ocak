@@ -5,6 +5,7 @@ mod context;
 mod coopmat;
 mod coopmat_attn;
 mod copyq;
+mod keep_clock;
 mod pipelines;
 mod profile;
 mod recorder;
