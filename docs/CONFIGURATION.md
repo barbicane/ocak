@@ -291,9 +291,11 @@ stay in VRAM and RAM. The model file is never written. The text is the same as f
 | :--- | :--- |
 | Qwen4, NemoChonk | Off. With `auto`, only where layers would otherwise run on the CPU; on APUs only NemoChonk |
 | gpt-oss, Qwen3 / Qwen3.5 MoE, MiniCPM5, Gemma 4 MoE and others of the generic executor | On when the experts are larger than all of the RAM |
-| GLM-4.7-Flash, Xing, Inkling 2 | The same. Not for Neutrino-2 |
+| The same models on an integrated GPU | On when the model does not fit in the memory the GPU can use. The experts in use stay in that memory, and prompts and replies are slower than with a model that fits. `0` goes back to keeping all of them in memory |
+| GLM-4.7-Flash, Xing, Inkling 2 | On when the experts are larger than all of the RAM; on integrated GPUs only with `auto` or `1` (not tested there). Not for Neutrino-2 |
 | Nemotron-H, Granite 4 hybrids | The same. Experts that do not fit otherwise run on the CPU, which answers faster while most of them fit in RAM; the SSD reads long prompts faster |
 
+A Ryzen 5 5500U laptop (Vega 7, 11 GB of RAM, NVMe) runs Qwen3-30B-A3B in UD-IQ2_XXS (9.7 GB): a 1271-token prompt at 74 tok/s, replies at 5-6 tok/s.
 What to expect with 12 GB of VRAM and an SSD of 2.8 GB/s: gpt-oss-120b (59 GiB) with 32 GB of RAM answers at 4-6 tok/s once warm. A memory limit of
 Docker or systemd is respected.
 
@@ -490,6 +492,7 @@ More switches for Qwen4 on HIP are listed in [QWEN4-HIP.md](QWEN4-HIP.md#setting
 
 | Variable | Meaning |
 | :--- | :--- |
+| `OCAK_CPU_KV=f16\|q8\|f32` | CPU backend: format of the KV cache. `f16` is the default with F16C. `q8` needs 44% less memory and is about as exact as the 8-bit cache of the GPU, so the wording of replies can change; long prompts were read 13% faster on a Ryzen 5 5500U, at the same speed on a Ryzen 5 5600. Needs a head size that is a multiple of 32. |
 | `OCAK_CPU_KV_F32=1` | CPU backend: keep the KV cache as 32-bit floats instead of 16-bit ones (the default with F16C, half the memory). |
 | `OCAK_CPU_SPIN=1` | CPU backend: worker threads spin between the short parallel steps instead of sleeping. 4-10% faster decode on an idle laptop, nothing on a desktop, and up to half the speed when other programs are busy. Off by default. |
 | `OCAK_CPU_Q8=0`, `OCAK_CPU_NO_BATCH=1` | CPU backend: the 32-bit float kernels instead of the integer ones; prompts token by token. Both are much slower. |

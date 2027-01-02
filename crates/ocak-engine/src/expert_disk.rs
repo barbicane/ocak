@@ -115,8 +115,8 @@ impl DiskIo {
         let free = crate::gpu_mem::free_host_visible(ctx).saturating_sub(crate::gpu_mem::host_reserve(1536));
         let ram = ocak_sysfs::amdgpu::host_memory().total_bytes;
         let mode = DiskMode::from_env();
-        let uma_wants = ctx.is_integrated() && mode != DiskMode::Off && in_host > 0;
-        if in_host == 0 || (!uma_wants && (ctx.is_integrated() || !mode.wants(in_host, free, ram))) {
+        // On an integrated GPU nobody has run these executors from the file yet: only when it is asked for.
+        if in_host == 0 || (ctx.is_integrated() && mode == DiskMode::Unset) || !mode.wants(in_host, free, ram) {
             return Ok(None);
         }
         let grouped = |t: &&ocak_gguf::TensorInfo| {
