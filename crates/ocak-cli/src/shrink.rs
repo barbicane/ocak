@@ -67,9 +67,12 @@ pub fn run(model: &str, models_dir: &Path, out: Option<PathBuf>, force: bool, op
              so a 3-bit copy would lose quality for a small gain (--force or --experts-only makes one anyway)"
         );
     }
+    if opts.experts_only && !g.tensors.iter().any(|t| t.name.contains("_exps.")) {
+        bail!("{} has no experts to shrink; try again without --experts-only", src.display());
+    }
     let Some(small) = shrink::shrunk_header_with(&g, opts) else {
         bail!(
-            "{} would hardly get smaller: its target matrices are at about 3 bits or less already",
+            "{} would hardly get smaller: the matrices to shrink are at about 3 bits or less already, or too few",
             src.display()
         );
     };

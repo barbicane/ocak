@@ -333,10 +333,11 @@ enum Cmd {
         /// Also for models that gain little from it (mixture of experts)
         #[arg(long)]
         force: bool,
-        /// Preserve the first and last N layers at their original quantization for higher quality
+        /// Keep the first and last N layers as they are: a slightly larger file, usually closer to the original
         #[arg(long, default_value_t = 0)]
         keep_edges: usize,
-        /// Shrink only 3D MoE routed-expert tensors, leaving attention and shared weights untouched
+        /// Mixture-of-experts models: shrink only the experts. The answers get noticeably worse, so compare them with the
+        /// original's before you keep the file
         #[arg(long)]
         experts_only: bool,
         #[arg(long, env = "OCAK_MODELS_DIR")]

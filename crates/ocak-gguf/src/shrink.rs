@@ -50,7 +50,7 @@ fn max_layer_count(g: &GgufFile) -> usize {
 fn shrunk_bytes_with(t: &TensorInfo, n_layers: usize, opts: ShrinkOpts) -> Option<u64> {
     let (idx_s, rest) = t.name.strip_prefix("blk.")?.split_once('.')?;
     let idx: usize = idx_s.parse().ok()?;
-    if opts.keep_edges > 0 && n_layers > 0 && (idx < opts.keep_edges || idx + opts.keep_edges >= n_layers) {
+    if opts.keep_edges > 0 && n_layers > 0 && (idx < opts.keep_edges || idx >= n_layers.saturating_sub(opts.keep_edges)) {
         return None;
     }
     let whole_k = t.n_cols().is_multiple_of(QK_K);
